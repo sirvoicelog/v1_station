@@ -12,8 +12,45 @@ namespace cli {
 
 namespace {
 
+enum class LocalCommands : uint8_t {
+    Alias = 0,
+    Config,
+    COUNT
+};
+enum class AliasSubcommand : uint8_t {
+    Add = 0,
+    Remove,
+    List,
+    COUNT
+};
+constexpr std::array<std::pair<std::string_view, LocalCommands>, static_cast<size_t>(LocalCommands ::COUNT)> commandTable = {{
+    {"alias",   LocalCommands::Alias},
+    {"config",    LocalCommands::Config},
+}};
+
+constexpr std::array<std::pair<std::string_view, AliasSubcommand>, static_cast<size_t>(AliasSubcommand::COUNT)> aliasSubcommandTable = {{
+    {"add",     AliasSubcommand::Add},
+    {"remove",  AliasSubcommand::Remove},
+    {"list",    AliasSubcommand::List},
+}};
+
+constexpr std::optional<AliasSubcommand> convert_to_enum(std::string_view s) {
+    const auto it = std::ranges::find(
+        aliasSubcommandTable, 
+        s, 
+        &std::pair<std::string_view, AliasSubcommand>::first
+    );
+
+    if (it != aliasSubcommandTable.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+
 std::vector<DroneAlias> g_drone_aliases = {
-    { "drone1", { 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00 } },
+    {"all", { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } },
+    { "drone1", { 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00 } },  
 };
 
 } // namespace
@@ -56,7 +93,7 @@ void start() {
         .help = "lock in gng",
         .hint = NULL,
         .func = [](int argc, char **argv) -> int {
-            if (argc < 2) {
+            if (argc < 4) {
                 printf("idk some hint add later gl bro\n");
                 return 1;
             }
@@ -147,6 +184,30 @@ void start() {
         },
     };
 
+    esp_consome_cmd_t local = {
+        .command = "local",
+        .help = "lock in gng",
+        .hint = NULL,
+        .func = [](int argc, char **argv) -> int {
+            if (argc < 3) {
+                printf("idk some hint add later gl bro\n");
+                return 1;
+            }
+            switch (std::stoi(argv[1])) {
+                case 1: {
+                    // Handle local command 1
+                    break;
+                }
+                case 2: {
+                    // Handle local command 2
+                    break;
+                }
+                default:
+                    printf("Unsupported local command: %d\n", std::stoi(argv[1]));
+                    return 1;
+            }
+        },
+    };
     esp_console_cmd_register(&drone);
 }
 
