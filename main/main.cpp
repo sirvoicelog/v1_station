@@ -18,10 +18,12 @@
 #include "motors.hpp"
 #include "sensors.hpp"
 #include "telem.hpp"
+#include "cli.hpp"
 
 extern "C" void app_main(void)
 {
 
     comms::start();         // creates the rx queue
-    bench_controller_start();
+    cli::start();           // creates the CLI task
+
 }

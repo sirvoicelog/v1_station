@@ -16,12 +16,13 @@ namespace {
 
 void send_heartbeat()
 {
-    comms::send_cmd(cmd::Cmd::Heartbeat, static_cast<uint8_t>(cmd::HeartbeatType::Send),
+    comms::send_cmd(cfg::kPeerMac, cmd::Cmd::Heartbeat,
+                    static_cast<uint8_t>(cmd::HeartbeatType::Send),
                     sendq::Priority::Normal);
 }
 void send_motion(cmd::MotionType t, sendq::Priority p)
 {
-    comms::send_cmd(cmd::Cmd::Motion, static_cast<uint8_t>(t), p, 3);
+    comms::send_cmd(cfg::kPeerMac, cmd::Cmd::Motion, static_cast<uint8_t>(t), p, 3);
 }
 
 // 15 s cycle, heartbeat at 10 Hz. Expected drone log:

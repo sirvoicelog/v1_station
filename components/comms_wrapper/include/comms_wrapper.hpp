@@ -54,7 +54,7 @@ public:
 private:
     alignas(alignof(cmd::Quat5)) uint8_t body_buf[cmd::kMaxBody]{};
     const void *body_ptr_ = nullptr;
-    sendq::PushResult handle_motion(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float[5] floatArgs) {
+    sendq::PushResult handle_motion(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float floatArgs[5]) {
         switch (static_cast<cmd::MotionType>(sub)) {
             case cmd::MotionType::Arm:
             case cmd::MotionType::Disarm:
@@ -91,7 +91,7 @@ private:
         }
         return comms::send_cmd_raw(dest, cmd::Cmd::Motion, sub, body_ptr_, static_cast<size_t>(cmd::body_size(cmd::Cmd::Motion, sub)), prio, retries);
     }
-    sendq::PushResult handle_motion_raw(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float[5] floatArgs) {
+    sendq::PushResult handle_motion_raw(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float floatArgs[5]) {
         switch (static_cast<cmd::MotionRawType>(sub)) {
             case cmd::MotionRawType::SetRates:
             case cmd::MotionRawType::SetVelocity: {

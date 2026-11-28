@@ -85,7 +85,7 @@ constexpr bool    kAcceptAnySource = true;     // DEV ONLY: when false, only kPe
 // The other end of the link. On the drone: the controller (passive telemetry goes here, and it
 // is the only accepted sender once kAcceptAnySource is false). On the second board: the drone
 // the bench controller commands. All zeros = unset (telemetry stream and bench sender stay off).
-constexpr std::array<uint8_t, 6> kPeerMac = {0, 0, 0, 0, 0, 0};
+constexpr std::array<uint8_t, 6> kPeerMac = {0x24, 0x6F, 0x28, 0x00, 0x00, 0x00};   // the drone's MAC
 
 // ---- Telemetry (drone -> controller) ----
 // Period of each SensorData stream. All streams are sent at Low priority, so they

@@ -247,15 +247,5 @@ inline size_t build_raw(uint8_t *buf, size_t cap, Cmd cmd, uint8_t sub, uint32_t
     return total;
 }
 
-inline sendq::PushResult send_cmd_raw(const Mac &dest, cmd::Cmd c, uint8_t sub,
-                                      const void *body, size_t len,
-                                      sendq::Priority prio, uint8_t retries = 0)
-{
-    //if (!cmd::is_unicast(dest)) return sendq::PushResult::Invalid;
-    uint8_t buf[cmd::kMaxPacket];
-    const size_t n = cmd::build_raw(buf, sizeof(buf), c, sub, next_counter(c), body, len);
-    if (n == 0) return sendq::PushResult::Invalid;
-    return send(dest, buf, n, prio, retries);
-}
 
 }  // namespace cmd

@@ -54,6 +54,17 @@ inline sendq::PushResult send_cmd(const Mac &dest, cmd::Cmd c, uint8_t sub,
     return send(dest, buf, n, prio, retries);
 }
 
+inline sendq::PushResult send_cmd_raw(const Mac &dest, cmd::Cmd c, uint8_t sub,
+                                      const void *body, size_t len,
+                                      sendq::Priority prio, uint8_t retries = 0)
+{
+    //if (!cmd::is_unicast(dest)) return sendq::PushResult::Invalid;
+    uint8_t buf[cmd::kMaxPacket];
+    const size_t n = cmd::build_raw(buf, sizeof(buf), c, sub, next_counter(c), body, len);
+    if (n == 0) return sendq::PushResult::Invalid;
+    return send(dest, buf, n, prio, retries);
+}
+
 // ---- Several drones at once -------------------------------------------------------
 // ESP-NOW has no multicast, so this is N unicasts: the packet is built ONCE (one counter),
 // then queued once per destination and sent back to back, each ACKed on its own. Within one
