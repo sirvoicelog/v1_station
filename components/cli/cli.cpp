@@ -61,6 +61,7 @@ enum class DroneCommands : uint8_t {
     MotionRaw,
     SensorReq,
     Heartbeat,
+    Test,
     COUNT
 };
 enum class MotionSubcommand : uint8_t {
@@ -92,6 +93,11 @@ enum class HeartbeatSubcommand : uint8_t {
     COUNT
 };
 
+enum class TestSubcommand : uint8_t {
+    Test = 0,
+    COUNT
+};
+
 constexpr std::array<std::pair<std::string_view, LocalCommands>, static_cast<size_t>(LocalCommands::COUNT)> commandTable = {{
     {"alias",     LocalCommands::Alias},
     {"heartbeat", LocalCommands::Heartbeat},
@@ -115,6 +121,7 @@ constexpr std::array<std::pair<std::string_view, DroneCommands>, static_cast<siz
     {"motion_raw", DroneCommands::MotionRaw},
     {"sensor_req", DroneCommands::SensorReq},
     {"heartbeat",  DroneCommands::Heartbeat},
+    {"test",       DroneCommands::Test},
 }};
 
 constexpr std::array<std::pair<std::string_view, MotionSubcommand>, static_cast<size_t>(MotionSubcommand::COUNT)> motionSubcommandTable = {{
@@ -143,6 +150,10 @@ constexpr std::array<std::pair<std::string_view, SensorReqSubcommand>, static_ca
 
 constexpr std::array<std::pair<std::string_view, HeartbeatSubcommand>, static_cast<size_t>(HeartbeatSubcommand::COUNT)> heartbeatSubcommandTable = {{
     {"request", HeartbeatSubcommand::Request},
+}};
+
+constexpr std::array<std::pair<std::string_view, TestSubcommand>, static_cast<size_t>(TestSubcommand::COUNT)> testSubcommandTable = {{
+    {"test", TestSubcommand::Test},
 }};
 
 template <typename Enum, size_t N>
@@ -259,7 +270,9 @@ void print_drone_usage()
         "              set_velocity <vx> <vy> <vz> <yawrate>\n"
         "  sensor_req  request_data | restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
         "  heartbeat   request   (one ping; for keepalives use 'local heartbeat')\n"
-        "request_data and heartbeat request wait for the drone's answer and print it.\n");
+        "request_data and heartbeat request wait for the drone's answer and print it.\n"
+        "also the test one yea do like drone d test test or sm idk \n"
+    );
 }
 
 void print_local_usage()
@@ -353,6 +366,9 @@ std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
     case cmd::Cmd::Heartbeat:
         if (sub == static_cast<uint8_t>(cmd::HeartbeatType::Request)) return Kind::None;
         break;   // Send is the keepalive: 'local heartbeat'
+    case cmd::Cmd::Test:
+        if (sub == static_cast<uint8_t>(cmd::TestType::Test)) return Kind::None;
+        break;
     default:
         break;
     }
@@ -413,6 +429,14 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
         switch (convert_to_enum<HeartbeatSubcommand>(sub_arg, heartbeatSubcommandTable).value_or(HeartbeatSubcommand::COUNT)) {
         case HeartbeatSubcommand::Request: out_sub = static_cast<uint8_t>(cmd::HeartbeatType::Request); return true;
         case HeartbeatSubcommand::COUNT:   break;
+        }
+        return false;
+    }
+    case DroneCommands::Test: {
+        out_cmd = cmd::Cmd::Test;
+        switch (convert_to_enum<TestSubcommand>(sub_arg, testSubcommandTable).value_or(TestSubcommand::COUNT)) {
+        case TestSubcommand::Test: out_sub = static_cast<uint8_t>(cmd::TestType::Test); return true;
+        case TestSubcommand::COUNT:   break;
         }
         return false;
     }

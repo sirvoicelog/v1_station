@@ -30,12 +30,12 @@ constexpr size_t  kMaxBody = 160;     // largest body is TofBody (132)
 
 // 0 is deliberately invalid so a zeroed buffer can't decode as a command.
 enum class Cmd : uint8_t {
-    Motion = 1, SensorReq = 2, Log = 3, Config = 4, MotionRaw = 5, SensorData = 6, Heartbeat = 7
+    Motion = 1, SensorReq = 2, Log = 3, Config = 4, MotionRaw = 5, SensorData = 6, Heartbeat = 7, Test = 8,
 };
 
-constexpr size_t kNumCmds = 8;   // array size for per-Cmd tables (Cmd values 1..7)
-static_assert(static_cast<size_t>(Cmd::Heartbeat) < kNumCmds, "kNumCmds too small for Cmd");
-
+constexpr size_t kNumCmds = 9;   // array size for per-Cmd tables (Cmd values 1..8)
+static_assert(static_cast<size_t>(Cmd::Test) < kNumCmds, "kNumCmds too small for Cmd");
+enum class TestType : uint8_t { Test = 1 };
 enum class HeartbeatType : uint8_t { Request = 1, Send = 2 };
 enum class MotionType : uint8_t {
     Arm = 1, Disarm = 2, Cut = 3, Launch = 4, Land = 5, Hover = 6,
@@ -111,7 +111,7 @@ static_assert(kMaxPacket <= kLinkMaxPayload, "packet exceeds link payload limit"
 constexpr bool for_drone(Cmd c)
 {
     return c == Cmd::Motion || c == Cmd::MotionRaw || c == Cmd::Config ||
-           c == Cmd::SensorReq || c == Cmd::Heartbeat;
+           c == Cmd::SensorReq || c == Cmd::Heartbeat || c == Cmd::Test;
 }
 constexpr bool for_controller(Cmd c)
 {
@@ -176,6 +176,11 @@ constexpr int body_size(Cmd c, uint8_t sub)
         switch (static_cast<HeartbeatType>(sub)) {
         case HeartbeatType::Request:
         case HeartbeatType::Send: return 0;    // counter in the header is enough
+        }
+        return -1;
+    case Cmd::Test:
+        switch (static_cast<TestType>(sub)) {
+        case TestType::Test: return 0;
         }
         return -1;
     }

@@ -35,6 +35,12 @@ public:
                 }
                 r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);
                 break;
+            case cmd::Cmd::Test:
+                if (sub != static_cast<uint8_t>(cmd::TestType::Test)) {
+                    return cli_err_t::InvalidArgs;
+                }
+                r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);
+                break;
             default:
                 r = sendq::PushResult::Invalid;
         }
