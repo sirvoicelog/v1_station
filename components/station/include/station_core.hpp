@@ -32,6 +32,19 @@ struct Drone {
     uint16_t        tof_nearest_mm = 0;   // 0 = none
 };
 
+// Zones with a reading (of 64) and the nearest one in mm (0 = none).
+inline void tof_summary(const cmd::TofBody &b, uint8_t &valid, uint16_t &nearest)
+{
+    valid = 0;
+    nearest = 0;
+    for (int i = 0; i < 64; i++) {
+        const uint16_t mm = b.mm[i];
+        if (mm == 0) continue;                       // 0 = invalid zone
+        ++valid;
+        if (nearest == 0 || mm < nearest) nearest = mm;
+    }
+}
+
 template <size_t N>
 class DroneTable {
 public:
@@ -69,12 +82,13 @@ public:
     }
 
     // Turning it on for a drone not seen yet adds it. Turning it off for an unknown
-    // drone is a no-op. False = bad address or table full.
+    // drone is a no-op, and one that never spoke is dropped again so a mistyped MAC does
+    // not hold a slot. False = bad address or table full.
     bool set_heartbeat(const cmd::Mac &mac, bool on)
     {
         if (!cmd::is_unicast(mac)) return false;
         if (!on) {
-            if (Drone *d = find(mac)) d->heartbeat = false;
+            if (Drone *d = find(mac)) { d->heartbeat = false; release_if_unheard(*d); }
             return true;
         }
         Drone *d = find_or_add(mac);
@@ -83,7 +97,10 @@ public:
         return true;
     }
 
-    void clear_heartbeats() { for (Drone &d : d_) d.heartbeat = false; }
+    void clear_heartbeats()
+    {
+        for (Drone &d : d_) { d.heartbeat = false; release_if_unheard(d); }
+    }
 
     size_t heartbeat_targets(cmd::Mac *out, size_t cap) const
     {
@@ -114,6 +131,8 @@ public:
     }
 
 private:
+    static void release_if_unheard(Drone &d) { if (d.used && d.rx_total == 0) d = Drone{}; }
+
     static void store(Drone &d, const cmd::Message &m)
     {
         const uint8_t t = m.h.sub;
@@ -126,20 +145,9 @@ private:
         case cmd::SensorType::Flow:    d.flow = m.get<cmd::FlowBody>();   break;
         case cmd::SensorType::Voltage: d.batt = m.get<cmd::ScalarBody>(); break;
         case cmd::SensorType::Temp:    d.temp = m.get<cmd::ScalarBody>(); break;
-        case cmd::SensorType::Tof: {
-            const cmd::TofBody b = m.get<cmd::TofBody>();
-            uint8_t  valid   = 0;
-            uint16_t nearest = 0;
-            for (int i = 0; i < 64; i++) {
-                const uint16_t mm = b.mm[i];
-                if (mm == 0) continue;                       // 0 = invalid zone
-                ++valid;
-                if (nearest == 0 || mm < nearest) nearest = mm;
-            }
-            d.tof_valid      = valid;
-            d.tof_nearest_mm = nearest;
+        case cmd::SensorType::Tof:
+            tof_summary(m.get<cmd::TofBody>(), d.tof_valid, d.tof_nearest_mm);
             break;
-        }
         case cmd::SensorType::Uwb: break;                    // no body defined yet
         }
     }

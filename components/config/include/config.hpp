@@ -43,8 +43,12 @@ constexpr std::array<uint8_t, 6> kPeerMac = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 constexpr uint8_t  kRetries           = 3;     // extra attempts for commands (no ACK -> resend)
 constexpr uint32_t kHeartbeatPeriodMs = 100;   // a drone's failsafe wants >= 10 Hz (it trips at 400 ms)
 constexpr uint32_t kOnlineTimeoutMs   = 1500;  // silent this long -> reported offline
+constexpr uint32_t kPingPeriodMs      = 500;   // drones with heartbeats on are also pinged (Heartbeat Request) this often,
+                                               // so their replies keep "online" truthful (the drone never answers keepalives)
+constexpr uint32_t kReplyWaitMs       = 300;   // how long `drone ... request` commands wait for the answer
 constexpr size_t   kMaxDrones         = kMaxRxPeers;
 
 static_assert(kMaxDrones >= 1, "need room for at least one drone");
+static_assert(kPingPeriodMs >= kHeartbeatPeriodMs, "ping is a multiple of the heartbeat tick");
 
 }  // namespace cfg

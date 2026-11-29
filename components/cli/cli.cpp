@@ -12,10 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_console.h"
 #include "esp_err.h"
+#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -176,22 +178,77 @@ std::string label(const cmd::Mac &m)
     return mac_str(m);
 }
 
+// "412 ms", "27.5 s", "3 min 4 s"
+std::string fmt_age(long long ms)
+{
+    char b[32];
+    if (ms < 1000)       std::snprintf(b, sizeof(b), "%lld ms", ms);
+    else if (ms < 60000) std::snprintf(b, sizeof(b), "%.1f s", static_cast<double>(ms) / 1000.0);
+    else                 std::snprintf(b, sizeof(b), "%lld min %lld s", ms / 60000, (ms % 60000) / 1000);
+    return b;
+}
+
+std::string imu_str(const cmd::ImuBody &b)
+{
+    char s[128];
+    std::snprintf(s, sizeof(s), "rpy[%.1f %.1f %.1f] gyro[%.1f %.1f %.1f] acc[%.2f %.2f %.2f]",
+                  b.rpy[0], b.rpy[1], b.rpy[2], b.gyro[0], b.gyro[1], b.gyro[2], b.acc[0], b.acc[1], b.acc[2]);
+    return s;
+}
+
+std::string flow_str(const cmd::FlowBody &b)
+{
+    char s[96];
+    std::snprintf(s, sizeof(s), "dist %d mm  quality range %u flow %u  v(%.2f, %.2f)",
+                  static_cast<int>(b.dist_mm), static_cast<unsigned>(b.range_q), static_cast<unsigned>(b.flow_q),
+                  b.vx, b.vy);
+    return s;
+}
+
+std::string tof_str(uint8_t valid, uint16_t nearest)
+{
+    char s[64];
+    std::snprintf(s, sizeof(s), "%u/64 zones valid, nearest %u mm", static_cast<unsigned>(valid),
+                  static_cast<unsigned>(nearest));
+    return s;
+}
+
+// A SensorData message as one line: "imu  rpy[..] ...", "batt 11.84 V", ...
+std::string sensor_str(const cmd::Message &m)
+{
+    char s[24];
+    switch (static_cast<cmd::SensorType>(m.h.sub)) {
+    case cmd::SensorType::Imu:  return "imu   " + imu_str(m.get<cmd::ImuBody>());
+    case cmd::SensorType::Flow: return "flow  " + flow_str(m.get<cmd::FlowBody>());
+    case cmd::SensorType::Tof: {
+        uint8_t valid; uint16_t nearest;
+        station::tof_summary(m.get<cmd::TofBody>(), valid, nearest);
+        return "tof   " + tof_str(valid, nearest);
+    }
+    case cmd::SensorType::Voltage:
+        std::snprintf(s, sizeof(s), "batt  %.2f V", m.get<cmd::ScalarBody>().value);
+        return s;
+    case cmd::SensorType::Temp:
+        std::snprintf(s, sizeof(s), "temp  %.1f C", m.get<cmd::ScalarBody>().value);
+        return s;
+    case cmd::SensorType::Uwb:  return "uwb";
+    }
+    return "?";
+}
+
 void print_drone_usage()
 {
     std::printf(
-        "usage: drone <alias|MAC|all> <cmd> <sub> [args...]\n"
-        "  cmd 1 Motion\n"
-        "      sub 1 Arm | 2 Disarm | 3 Cut | 4 Launch | 5 Land | 6 Hover      (no args)\n"
-        "      sub 7 SetAltitude <f> | 8 SetYaw <f>\n"
-        "      sub 9 MoveTo | 10 AbsMoveTo   <f> <f> <f> <f>\n"
-        "  cmd 5 MotionRaw\n"
-        "      sub 1 SetRates <roll> <pitch> <yaw> <thrust>\n"
-        "      sub 2 SetAttitude <qw> <qx> <qy> <qz> <thrust>\n"
-        "      sub 3 SetVelocity <vx> <vy> <vz> <yawrate>\n"
-        "  cmd 2 SensorReq\n"
-        "      sub 1 RequestData | 2 Restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
-        "  cmd 7 Heartbeat\n"
-        "      sub 1 Request   (ask the drone to answer; for keepalives use 'local heartbeat')\n");
+        "usage: drone <alias|MAC|all> <command> <sub> [args...]\n"
+        "  motion      arm | disarm | cut | launch | land | hover        (no args)\n"
+        "              set_altitude <f> | set_yaw <f>\n"
+        "              move_to | abs_move_to   <f> <f> <f> <f>\n"
+        "  motion_raw  set_rates <roll> <pitch> <yaw> <thrust>\n"
+        "              set_attitude <qw> <qx> <qy> <qz> <thrust>\n"
+        "              set_velocity <vx> <vy> <vz> <yawrate>\n"
+        "  sensor_req  request_data | restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
+        "  heartbeat   request   (one ping; for keepalives use 'local heartbeat')\n"
+        "request_data and heartbeat request wait for the drone's answer and print it.\n");
 }
 
 void print_local_usage()
@@ -354,9 +411,25 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
     return false;
 }
 
+// The answer a request command should produce (so the console can wait for it), if any.
+struct Expected { cmd::Cmd c; uint8_t sub; };
+std::optional<Expected> reply_for(cmd::Cmd c, uint8_t sub, uint8_t sensor)
+{
+    if (c == cmd::Cmd::Heartbeat && sub == static_cast<uint8_t>(cmd::HeartbeatType::Request)) {
+        return Expected{cmd::Cmd::Heartbeat, static_cast<uint8_t>(cmd::HeartbeatType::Send)};
+    }
+    if (c == cmd::Cmd::SensorReq && sub == static_cast<uint8_t>(cmd::SensorAction::RequestData)) {
+        return Expected{cmd::Cmd::SensorData, sensor};   // the drone answers with that sensor's packet
+    }
+    return std::nullopt;
+}
+
 int cmd_drone(int argc, char **argv)
 {
-    if (argc < 4) { print_drone_usage(); return 1; }
+    if (argc < 4) {
+        print_drone_usage();
+        return argc == 1 ? 0 : 1;   // a bare `drone` just asks for help: not an error
+    }
 
     cmd::Cmd c = cmd::Cmd::Motion;
     uint8_t sub = 0;
@@ -399,15 +472,43 @@ int cmd_drone(int argc, char **argv)
     std::vector<cmd::Mac> targets;
     if (!resolve_targets(argv[1], targets)) return 1;
 
+    const std::optional<Expected> want = reply_for(c, sub, sensor);
+
     // One unicast per drone. "all" is just every alias in turn: there is no broadcast, so a
-    // command only ever reaches drones that were named (or aliased).
+    // command only ever reaches drones that were named (or aliased). Requests wait for their
+    // answer one drone at a time (up to cfg::kReplyWaitMs each).
     CommsWrapper wrapper;
     int rc = 0;
     for (const cmd::Mac &mac : targets) {
+        if (want) station::expect(mac, want->c, want->sub);
+        const int64_t t0 = esp_timer_get_time();
+
         const cli_err_t r = wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries,
                                             nf > 0 ? f : nullptr, sensor);
-        std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
-        if (r != cli_err_t::Executed) rc = 1;
+        if (r != cli_err_t::Executed) {
+            std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
+            rc = 1;
+            continue;
+        }
+        if (!want) {   // nothing comes back for these: "queued" is all the station can say
+            std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
+            continue;
+        }
+
+        cmd::Message reply;
+        if (!station::wait_reply(cfg::kReplyWaitMs, reply)) {
+            std::printf("  %s: no reply within %u ms (%s)\n", label(mac).c_str(),
+                        static_cast<unsigned>(cfg::kReplyWaitMs),
+                        c == cmd::Cmd::Heartbeat ? "drone off, out of range, or on another channel"
+                                                 : "drone off, or that sensor has no sample yet");
+            continue;
+        }
+        const long long ms = std::max<long long>(0, (reply.rx_us - t0) / 1000);
+        if (c == cmd::Cmd::Heartbeat) {
+            std::printf("  %s: heartbeat reply (%lld ms)\n", label(mac).c_str(), ms);
+        } else {
+            std::printf("  %s: %s  (%lld ms)\n", label(mac).c_str(), sensor_str(reply).c_str(), ms);
+        }
     }
     return rc;
 }
@@ -522,6 +623,14 @@ int local_heartbeat(int argc, char **argv)
 
 long long age_ms(int64_t now_us, int64_t then_us) { return static_cast<long long>((now_us - then_us) / 1000); }
 
+// ONLINE: heard recently. OFFLINE: heartbeats are on, so it should be talking and is not.
+// idle: nobody is heartbeating it, so silence is normal (e.g. after a one-shot request).
+const char *state_text(const station::Drone &d)
+{
+    if (d.online) return "ONLINE";
+    return d.heartbeat ? "OFFLINE" : "idle";
+}
+
 int local_status(int argc, char **)
 {
     if (argc != 2) { print_local_usage(); return 1; }
@@ -532,32 +641,31 @@ int local_status(int argc, char **)
 
     using ST = cmd::SensorType;
     for (const station::Drone &d : drones) {
-        char last[32] = "never heard";   // heartbeats can be enabled for a drone before it has spoken
-        if (d.rx_total > 0) std::snprintf(last, sizeof(last), "last rx %lld ms ago", age_ms(now, d.last_rx_us));
+        std::string last = "never heard";   // heartbeats can be enabled for a drone before it has spoken
+        if (d.rx_total > 0) last = "last heard " + fmt_age(age_ms(now, d.last_rx_us)) + " ago";
         std::printf("%s  %s  heartbeat %s  %s  %u pkts\n",
-                    label(d.mac).c_str(), d.online ? "ONLINE" : "OFFLINE", d.heartbeat ? "ON" : "off",
-                    last, static_cast<unsigned>(d.rx_total));
+                    label(d.mac).c_str(), state_text(d), d.heartbeat ? "ON" : "off",
+                    last.c_str(), static_cast<unsigned>(d.rx_total));
 
         auto n  = [&](ST t) { return static_cast<unsigned>(d.count[static_cast<size_t>(t)]); };
-        auto ag = [&](ST t) { return age_ms(now, d.sample_us[static_cast<size_t>(t)]); };
+        auto ag = [&](ST t) { return fmt_age(age_ms(now, d.sample_us[static_cast<size_t>(t)])); };
+        char v[24];
 
         if (n(ST::Imu))
-            std::printf("    imu   n=%u age %lld ms  rpy[%.1f %.1f %.1f] gyro[%.1f %.1f %.1f] acc[%.2f %.2f %.2f]\n",
-                        n(ST::Imu), ag(ST::Imu), d.imu.rpy[0], d.imu.rpy[1], d.imu.rpy[2],
-                        d.imu.gyro[0], d.imu.gyro[1], d.imu.gyro[2], d.imu.acc[0], d.imu.acc[1], d.imu.acc[2]);
+            std::printf("    imu   n=%u age %s  %s\n", n(ST::Imu), ag(ST::Imu).c_str(), imu_str(d.imu).c_str());
         if (n(ST::Flow))
-            std::printf("    flow  n=%u age %lld ms  dist %d mm  quality range %u flow %u  v(%.2f, %.2f)\n",
-                        n(ST::Flow), ag(ST::Flow), static_cast<int>(d.flow.dist_mm),
-                        static_cast<unsigned>(d.flow.range_q), static_cast<unsigned>(d.flow.flow_q),
-                        d.flow.vx, d.flow.vy);
+            std::printf("    flow  n=%u age %s  %s\n", n(ST::Flow), ag(ST::Flow).c_str(), flow_str(d.flow).c_str());
         if (n(ST::Tof))
-            std::printf("    tof   n=%u age %lld ms  %u/64 zones valid, nearest %u mm\n",
-                        n(ST::Tof), ag(ST::Tof), static_cast<unsigned>(d.tof_valid),
-                        static_cast<unsigned>(d.tof_nearest_mm));
-        if (n(ST::Voltage))
-            std::printf("    batt  n=%u age %lld ms  %.2f V\n", n(ST::Voltage), ag(ST::Voltage), d.batt.value);
-        if (n(ST::Temp))
-            std::printf("    temp  n=%u age %lld ms  %.1f C\n", n(ST::Temp), ag(ST::Temp), d.temp.value);
+            std::printf("    tof   n=%u age %s  %s\n", n(ST::Tof), ag(ST::Tof).c_str(),
+                        tof_str(d.tof_valid, d.tof_nearest_mm).c_str());
+        if (n(ST::Voltage)) {
+            std::snprintf(v, sizeof(v), "%.2f V", d.batt.value);
+            std::printf("    batt  n=%u age %s  %s\n", n(ST::Voltage), ag(ST::Voltage).c_str(), v);
+        }
+        if (n(ST::Temp)) {
+            std::snprintf(v, sizeof(v), "%.1f C", d.temp.value);
+            std::printf("    temp  n=%u age %s  %s\n", n(ST::Temp), ag(ST::Temp).c_str(), v);
+        }
     }
 
     // Aliases the station has never heard from (and never enabled heartbeats for).
@@ -593,7 +701,7 @@ int local_stats(int argc, char **)
 
 int cmd_local(int argc, char **argv)
 {
-    if (argc < 2) { print_local_usage(); return 1; }
+    if (argc < 2) { print_local_usage(); return 0; }   // bare `local` asks for help: not an error
 
     switch (convert_to_enum<LocalCommands>(argv[1], commandTable).value_or(LocalCommands::COUNT)) {
     case LocalCommands::Alias:     return local_alias(argc, argv);
@@ -676,14 +784,28 @@ void list_aliases()
 void start()
 {
     // The REPL reads whichever console menuconfig selected (UART, USB-Serial-JTAG or USB CDC).
-    // new_repl_stdio() initialises the console itself, so there is no esp_console_init() here.
+    // The new_repl_*() calls initialise the console themselves, so there is no esp_console_init() here.
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt             = "station> ";
     repl_config.max_cmdline_length = 256;
     repl_config.task_stack_size    = cfg::kReplStack;   // float printf in 'local status' is stack hungry
 
     esp_console_repl_t *repl = nullptr;
-    ESP_ERROR_CHECK(esp_console_new_repl_stdio(&repl_config, &repl));
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+    ESP_ERROR_CHECK(esp_console_new_repl_stdio(&repl_config, &repl));   // follows the menuconfig console
+#elif CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+    // IDF 6.0 has no new_repl_stdio(): pick the backend that matches menuconfig.
+    esp_console_dev_uart_config_t dev_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_uart(&dev_config, &repl_config, &repl));
+#elif CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_console_dev_usb_serial_jtag_config_t dev_config = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&dev_config, &repl_config, &repl));
+#elif CONFIG_ESP_CONSOLE_USB_CDC
+    esp_console_dev_usb_cdc_config_t dev_config = ESP_CONSOLE_DEV_CDC_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_usb_cdc(&dev_config, &repl_config, &repl));
+#else
+#error "cli: unsupported console backend (menuconfig > Component config > ESP System Settings > Channel for console output)"
+#endif
 
     ESP_ERROR_CHECK(esp_console_register_help_command());
     register_commands();

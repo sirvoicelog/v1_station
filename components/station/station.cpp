@@ -6,6 +6,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -21,6 +22,17 @@ constexpr const char *TAG = "station";
 
 DroneTable<cfg::kMaxDrones> g_table;   // guarded by g_mtx
 std::mutex                  g_mtx;
+
+// The console's pending request (see expect()). Guarded by g_mtx; the semaphore wakes the console.
+struct Waiter {
+    bool        armed = false;
+    cmd::Mac    from{};
+    cmd::Cmd    c   = cmd::Cmd::Heartbeat;
+    uint8_t     sub = 0;
+    cmd::Message msg;
+};
+Waiter            g_wait;
+SemaphoreHandle_t g_wait_sem = nullptr;
 
 TickType_t ms_to_ticks(uint32_t ms)
 {
@@ -42,9 +54,14 @@ void handle(const cmd::Message &m)
 {
     bool came_online = false;
     bool tracked     = false;
+    bool announce    = false;   // only drones we are heartbeating are expected to stay up
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         tracked = g_table.record(m, came_online);
+        if (tracked) {
+            const Drone *d = g_table.find(m.src);
+            announce = d != nullptr && d->heartbeat;
+        }
     }
 
     if (!tracked) {
@@ -56,7 +73,18 @@ void handle(const cmd::Message &m)
         }
         return;
     }
-    if (came_online) ESP_LOGI(TAG, MACSTR " online", MAC2STR(m.src));
+    if (came_online && announce) ESP_LOGI(TAG, MACSTR " online", MAC2STR(m.src));
+
+    bool hit = false;   // is this what the console is waiting for?
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        if (g_wait.armed && g_wait.from == m.src && g_wait.c == m.h.cmd && g_wait.sub == m.h.sub) {
+            g_wait.msg   = m;
+            g_wait.armed = false;
+            hit = true;
+        }
+    }
+    if (hit) xSemaphoreGive(g_wait_sem);
 
     switch (m.h.cmd) {
     case cmd::Cmd::Log: {
@@ -84,6 +112,12 @@ void expire_offline()
         std::lock_guard<std::mutex> lk(g_mtx);
         n = g_table.expire(esp_timer_get_time(),
                            static_cast<int64_t>(cfg::kOnlineTimeoutMs) * 1000, gone, cfg::kMaxDrones);
+        size_t keep = 0;   // a drone nobody is heartbeating just went quiet after a one-shot request: not news
+        for (size_t i = 0; i < n; i++) {
+            const Drone *d = g_table.find(gone[i]);
+            if (d != nullptr && d->heartbeat) gone[keep++] = gone[i];
+        }
+        n = keep;
     }
     for (size_t i = 0; i < n; i++) {
         ESP_LOGW(TAG, MACSTR " offline (silent for %u ms)", MAC2STR(gone[i]),
@@ -102,6 +136,8 @@ void rx_task(void *)
 
 void heartbeat_task(void *)
 {
+    constexpr unsigned kPingEvery = cfg::kPingPeriodMs / cfg::kHeartbeatPeriodMs;   // in ticks
+    unsigned tick = 0;
     TickType_t last = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last, ms_to_ticks(cfg::kHeartbeatPeriodMs));
@@ -119,6 +155,13 @@ void heartbeat_task(void *)
         comms::send_cmd_multi(targets, n, cmd::Cmd::Heartbeat,
                               static_cast<uint8_t>(cmd::HeartbeatType::Send),
                               sendq::Priority::High, 0);
+
+        // Same priority as the keepalives so the shared Heartbeat counter stays in order.
+        if (++tick % kPingEvery == 0) {
+            comms::send_cmd_multi(targets, n, cmd::Cmd::Heartbeat,
+                                  static_cast<uint8_t>(cmd::HeartbeatType::Request),
+                                  sendq::Priority::High, 0);
+        }
     }
 }
 
@@ -126,10 +169,35 @@ void heartbeat_task(void *)
 
 void start()
 {
+    g_wait_sem = xSemaphoreCreateBinary();
     xTaskCreatePinnedToCore(rx_task,        "station_rx", cfg::kStackDefault, nullptr,
                             cfg::kRxPrio,        nullptr, cfg::kAppCore);
     xTaskCreatePinnedToCore(heartbeat_task, "station_hb", cfg::kStackDefault, nullptr,
                             cfg::kHeartbeatPrio, nullptr, cfg::kAppCore);
+}
+
+void expect(const cmd::Mac &from, cmd::Cmd c, uint8_t sub)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_wait.armed = true;
+        g_wait.from  = from;
+        g_wait.c     = c;
+        g_wait.sub   = sub;
+    }
+    xSemaphoreTake(g_wait_sem, 0);   // forget a stale wake-up from an earlier request
+}
+
+bool wait_reply(uint32_t timeout_ms, cmd::Message &out)
+{
+    if (xSemaphoreTake(g_wait_sem, ms_to_ticks(timeout_ms)) == pdTRUE) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        out = g_wait.msg;
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_wait.armed = false;   // gave up; ignore a late answer
+    return false;
 }
 
 bool set_heartbeat(const cmd::Mac &drone, bool on)
