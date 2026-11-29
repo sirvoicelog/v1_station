@@ -48,6 +48,18 @@ constexpr uint32_t kPingPeriodMs      = 500;   // drones with heartbeats on are 
 constexpr uint32_t kReplyWaitMs       = 300;   // how long `drone ... request` commands wait for the answer
 constexpr size_t   kMaxDrones         = kMaxRxPeers;
 
+// ---- Defaults loaded at boot ----
+// Aliases that exist as soon as the station starts, so there is nothing to retype after a
+// reset. `local alias add/remove` still work on top of them (those changes last until reset).
+// Heartbeats are never on by default: a drone only gets them when you turn them on.
+struct DefaultAlias {
+    const char                *name;   // no ':' and not "all"
+    std::array<uint8_t, 6>     mac;    // the drone's "my STA MAC", printed at its boot
+};
+constexpr DefaultAlias kDefaultAliases[] = {
+    { "d", { 0x98, 0xA3, 0x16, 0xEF, 0xB9, 0xB8 } },   // the bench drone
+};
+
 static_assert(kMaxDrones >= 1, "need room for at least one drone");
 static_assert(kPingPeriodMs >= kHeartbeatPeriodMs, "ping is a multiple of the heartbeat tick");
 

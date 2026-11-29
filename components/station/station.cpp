@@ -25,10 +25,7 @@ std::mutex                  g_mtx;
 
 // The console's pending request (see expect()). Guarded by g_mtx; the semaphore wakes the console.
 struct Waiter {
-    bool        armed = false;
-    cmd::Mac    from{};
-    cmd::Cmd    c   = cmd::Cmd::Heartbeat;
-    uint8_t     sub = 0;
+    Expectation  e;
     cmd::Message msg;
 };
 Waiter            g_wait;
@@ -38,16 +35,6 @@ TickType_t ms_to_ticks(uint32_t ms)
 {
     const TickType_t t = pdMS_TO_TICKS(ms);
     return t == 0 ? 1 : t;   // never 0: a zero wait would spin
-}
-
-const char *log_level(uint8_t sub)
-{
-    switch (static_cast<cmd::LogType>(sub)) {
-    case cmd::LogType::Info:    return "info";
-    case cmd::LogType::Warning: return "warn";
-    case cmd::LogType::Error:   return "error";
-    }
-    return "?";
 }
 
 void handle(const cmd::Message &m)
@@ -78,9 +65,9 @@ void handle(const cmd::Message &m)
     bool hit = false;   // is this what the console is waiting for?
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        if (g_wait.armed && g_wait.from == m.src && g_wait.c == m.h.cmd && g_wait.sub == m.h.sub) {
-            g_wait.msg   = m;
-            g_wait.armed = false;
+        if (answers(g_wait.e, m)) {
+            g_wait.msg      = m;
+            g_wait.e.armed  = false;
             hit = true;
         }
     }
@@ -88,9 +75,14 @@ void handle(const cmd::Message &m)
 
     switch (m.h.cmd) {
     case cmd::Cmd::Log: {
+        if (hit) break;   // the console prints it on the line of the command it answers
         const cmd::LogBody b = m.get<cmd::LogBody>();
         const int n = std::min<int>(b.len, static_cast<int>(sizeof(b.text)));   // not null-terminated
-        ESP_LOGI(TAG, MACSTR " [%s] %.*s", MAC2STR(m.src), log_level(m.h.sub), n, b.text);
+        switch (static_cast<cmd::LogType>(m.h.sub)) {
+        case cmd::LogType::Error:   ESP_LOGE(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
+        case cmd::LogType::Warning: ESP_LOGW(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
+        case cmd::LogType::Info:    ESP_LOGI(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
+        }
         break;
     }
     case cmd::Cmd::Heartbeat:
@@ -180,10 +172,7 @@ void expect(const cmd::Mac &from, cmd::Cmd c, uint8_t sub)
 {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        g_wait.armed = true;
-        g_wait.from  = from;
-        g_wait.c     = c;
-        g_wait.sub   = sub;
+        g_wait.e = Expectation{true, from, c, sub};
     }
     xSemaphoreTake(g_wait_sem, 0);   // forget a stale wake-up from an earlier request
 }
@@ -196,7 +185,7 @@ bool wait_reply(uint32_t timeout_ms, cmd::Message &out)
         return true;
     }
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_wait.armed = false;   // gave up; ignore a late answer
+    g_wait.e.armed = false;   // gave up; a late answer is printed normally
     return false;
 }
 

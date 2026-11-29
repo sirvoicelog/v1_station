@@ -236,6 +236,17 @@ std::string sensor_str(const cmd::Message &m)
     return "?";
 }
 
+// "[warn] arm refused: no link"
+std::string log_str(const cmd::Message &m)
+{
+    const cmd::LogBody b = m.get<cmd::LogBody>();
+    const char *lv = "info";
+    if (m.h.sub == static_cast<uint8_t>(cmd::LogType::Warning)) lv = "warn";
+    if (m.h.sub == static_cast<uint8_t>(cmd::LogType::Error))   lv = "error";
+    const size_t n = std::min<size_t>(b.len, sizeof(b.text));   // not null-terminated
+    return std::string("[") + lv + "] " + std::string(b.text, n);
+}
+
 void print_drone_usage()
 {
     std::printf(
@@ -472,15 +483,22 @@ int cmd_drone(int argc, char **argv)
     std::vector<cmd::Mac> targets;
     if (!resolve_targets(argv[1], targets)) return 1;
 
-    const std::optional<Expected> want = reply_for(c, sub, sensor);
+    const std::optional<Expected> request = reply_for(c, sub, sensor);   // data requests: the answer is the point
+    // Other commands get a Log reply from the drone ("armed", "arm refused: no link", ...).
+    // Wait for it only when there is one drone: with several, every command is sent first
+    // (a Cut must not queue behind a wait) and the replies print as they arrive.
+    const bool waiting = request.has_value() || targets.size() == 1;
 
     // One unicast per drone. "all" is just every alias in turn: there is no broadcast, so a
-    // command only ever reaches drones that were named (or aliased). Requests wait for their
-    // answer one drone at a time (up to cfg::kReplyWaitMs each).
+    // command only ever reaches drones that were named (or aliased). Data requests wait for
+    // their answer one drone at a time (up to cfg::kReplyWaitMs each).
     CommsWrapper wrapper;
     int rc = 0;
     for (const cmd::Mac &mac : targets) {
-        if (want) station::expect(mac, want->c, want->sub);
+        if (waiting) {
+            station::expect(mac, request ? request->c : cmd::Cmd::Log,
+                                 request ? request->sub : station::kAnySub);
+        }
         const int64_t t0 = esp_timer_get_time();
 
         const cli_err_t r = wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries,
@@ -490,21 +508,28 @@ int cmd_drone(int argc, char **argv)
             rc = 1;
             continue;
         }
-        if (!want) {   // nothing comes back for these: "queued" is all the station can say
+        if (!waiting) {   // several drones: "queued" is all there is to say now
             std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
             continue;
         }
 
         cmd::Message reply;
         if (!station::wait_reply(cfg::kReplyWaitMs, reply)) {
-            std::printf("  %s: no reply within %u ms (%s)\n", label(mac).c_str(),
-                        static_cast<unsigned>(cfg::kReplyWaitMs),
-                        c == cmd::Cmd::Heartbeat ? "drone off, out of range, or on another channel"
-                                                 : "drone off, or that sensor has no sample yet");
+            if (!request) {
+                std::printf("  %s: queued, no confirmation from the drone within %u ms\n",
+                            label(mac).c_str(), static_cast<unsigned>(cfg::kReplyWaitMs));
+            } else {
+                std::printf("  %s: no reply within %u ms (%s)\n", label(mac).c_str(),
+                            static_cast<unsigned>(cfg::kReplyWaitMs),
+                            c == cmd::Cmd::Heartbeat ? "drone off, out of range, or on another channel"
+                                                     : "drone off, or that sensor has no sample yet");
+            }
             continue;
         }
         const long long ms = std::max<long long>(0, (reply.rx_us - t0) / 1000);
-        if (c == cmd::Cmd::Heartbeat) {
+        if (reply.h.cmd == cmd::Cmd::Log) {
+            std::printf("  %s: %s  (%lld ms)\n", label(mac).c_str(), log_str(reply).c_str(), ms);
+        } else if (c == cmd::Cmd::Heartbeat) {
             std::printf("  %s: heartbeat reply (%lld ms)\n", label(mac).c_str(), ms);
         } else {
             std::printf("  %s: %s  (%lld ms)\n", label(mac).c_str(), sensor_str(reply).c_str(), ms);
@@ -783,6 +808,10 @@ void list_aliases()
 
 void start()
 {
+    for (const cfg::DefaultAlias &a : cfg::kDefaultAliases) {
+        if (!add_alias(a.name, a.mac)) ESP_LOGW(TAG, "default alias '%s' refused (bad name or MAC)", a.name);
+    }
+
     // The REPL reads whichever console menuconfig selected (UART, USB-Serial-JTAG or USB CDC).
     // The new_repl_*() calls initialise the console themselves, so there is no esp_console_init() here.
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();

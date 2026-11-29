@@ -32,6 +32,27 @@ struct Drone {
     uint16_t        tof_nearest_mm = 0;   // 0 = none
 };
 
+// ---- What the console is waiting for ----
+// expect() on a sub with this value matches any sub of that cmd.
+constexpr uint8_t kAnySub = 0xFF;
+
+struct Expectation {
+    bool     armed = false;
+    cmd::Mac from{};
+    cmd::Cmd c     = cmd::Cmd::Heartbeat;
+    uint8_t  sub   = 0;
+};
+
+// Is `m` the answer? A drone answers a request with the data asked for, or with a Log packet
+// saying what happened or why it can't ("no data: sensor 4", "arm refused: no link"). Both
+// count, but only from the drone that was asked.
+inline bool answers(const Expectation &e, const cmd::Message &m)
+{
+    if (!e.armed || !(e.from == m.src)) return false;
+    if (m.h.cmd == cmd::Cmd::Log) return true;
+    return m.h.cmd == e.c && (e.sub == kAnySub || m.h.sub == e.sub);
+}
+
 // Zones with a reading (of 64) and the nearest one in mm (0 = none).
 inline void tof_summary(const cmd::TofBody &b, uint8_t &valid, uint16_t &nearest)
 {
