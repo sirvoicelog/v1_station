@@ -1,29 +1,18 @@
 /*
- * Application entry point: initialises each component and starts its tasks.
+ * Station entry point.
  *
- * Drone (cfg::kIsDrone = true):
- *   motors  - LEDC outputs (single owner: the control task)
- *   sensors - IMU / flow / ToF / battery / temperature -> snapshot getters
- *   comms   - ESP-NOW node, validated receive queue
- *   control - command task
- *   telem   - streams SensorData to the controller, answers SensorReq
- *
- * Second board (kIsDrone = false): comms + bench_controller (stand-in controller)
+ *   comms   - ESP-NOW node, unicast only, validated receive queue
+ *   station - drains the receive queue, tracks each drone, sends keepalive heartbeats
+ *   cli     - serial console: `drone ...` sends commands, `local ...` manages the station
  */
 
-#include "bench_controller.hpp"
-#include "comms.hpp"
-#include "config.hpp"
-#include "control.hpp"
-#include "motors.hpp"
-#include "sensors.hpp"
-#include "telem.hpp"
 #include "cli.hpp"
+#include "comms.hpp"
+#include "station.hpp"
 
 extern "C" void app_main(void)
 {
-
-    comms::start();         // creates the rx queue
-    cli::start();           // creates the CLI task
-
+    comms::start();     // creates the rx queue and the tx task
+    station::start();   // rx + heartbeat tasks (needs the rx queue)
+    cli::start();       // console REPL
 }

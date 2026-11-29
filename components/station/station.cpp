@@ -1,0 +1,153 @@
+#include "station.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <mutex>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+
+#include "comms.hpp"
+#include "config.hpp"
+
+namespace station {
+namespace {
+
+constexpr const char *TAG = "station";
+
+DroneTable<cfg::kMaxDrones> g_table;   // guarded by g_mtx
+std::mutex                  g_mtx;
+
+TickType_t ms_to_ticks(uint32_t ms)
+{
+    const TickType_t t = pdMS_TO_TICKS(ms);
+    return t == 0 ? 1 : t;   // never 0: a zero wait would spin
+}
+
+const char *log_level(uint8_t sub)
+{
+    switch (static_cast<cmd::LogType>(sub)) {
+    case cmd::LogType::Info:    return "info";
+    case cmd::LogType::Warning: return "warn";
+    case cmd::LogType::Error:   return "error";
+    }
+    return "?";
+}
+
+void handle(const cmd::Message &m)
+{
+    bool came_online = false;
+    bool tracked     = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        tracked = g_table.record(m, came_online);
+    }
+
+    if (!tracked) {
+        static int64_t last_warn_us = 0;   // rx task only
+        const int64_t now = esp_timer_get_time();
+        if (now - last_warn_us > 1'000'000) {
+            last_warn_us = now;
+            ESP_LOGW(TAG, "drone table full, ignoring " MACSTR, MAC2STR(m.src));
+        }
+        return;
+    }
+    if (came_online) ESP_LOGI(TAG, MACSTR " online", MAC2STR(m.src));
+
+    switch (m.h.cmd) {
+    case cmd::Cmd::Log: {
+        const cmd::LogBody b = m.get<cmd::LogBody>();
+        const int n = std::min<int>(b.len, static_cast<int>(sizeof(b.text)));   // not null-terminated
+        ESP_LOGI(TAG, MACSTR " [%s] %.*s", MAC2STR(m.src), log_level(m.h.sub), n, b.text);
+        break;
+    }
+    case cmd::Cmd::Heartbeat:
+        if (m.h.sub == static_cast<uint8_t>(cmd::HeartbeatType::Request)) {   // "are you alive?" -> yes
+            comms::send_cmd(m.src, cmd::Cmd::Heartbeat,
+                            static_cast<uint8_t>(cmd::HeartbeatType::Send), sendq::Priority::Normal);
+        }
+        break;
+    default:
+        break;   // SensorData is already stored by record()
+    }
+}
+
+void expire_offline()
+{
+    cmd::Mac gone[cfg::kMaxDrones];
+    size_t n;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        n = g_table.expire(esp_timer_get_time(),
+                           static_cast<int64_t>(cfg::kOnlineTimeoutMs) * 1000, gone, cfg::kMaxDrones);
+    }
+    for (size_t i = 0; i < n; i++) {
+        ESP_LOGW(TAG, MACSTR " offline (silent for %u ms)", MAC2STR(gone[i]),
+                 static_cast<unsigned>(cfg::kOnlineTimeoutMs));
+    }
+}
+
+void rx_task(void *)
+{
+    cmd::Message m;
+    for (;;) {
+        if (xQueueReceive(comms::rx_queue(), &m, ms_to_ticks(100)) == pdTRUE) handle(m);
+        expire_offline();   // also runs when nothing arrives: silence is what it detects
+    }
+}
+
+void heartbeat_task(void *)
+{
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, ms_to_ticks(cfg::kHeartbeatPeriodMs));
+
+        cmd::Mac targets[cfg::kMaxDrones];
+        size_t n;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            n = g_table.heartbeat_targets(targets, cfg::kMaxDrones);
+        }
+        if (n == 0) continue;
+
+        // One packet, one counter, queued once per drone. Retries 0: a late heartbeat is
+        // useless and the next one is only kHeartbeatPeriodMs away.
+        comms::send_cmd_multi(targets, n, cmd::Cmd::Heartbeat,
+                              static_cast<uint8_t>(cmd::HeartbeatType::Send),
+                              sendq::Priority::High, 0);
+    }
+}
+
+}  // namespace
+
+void start()
+{
+    xTaskCreatePinnedToCore(rx_task,        "station_rx", cfg::kStackDefault, nullptr,
+                            cfg::kRxPrio,        nullptr, cfg::kAppCore);
+    xTaskCreatePinnedToCore(heartbeat_task, "station_hb", cfg::kStackDefault, nullptr,
+                            cfg::kHeartbeatPrio, nullptr, cfg::kAppCore);
+}
+
+bool set_heartbeat(const cmd::Mac &drone, bool on)
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    return g_table.set_heartbeat(drone, on);
+}
+
+void clear_heartbeats()
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_table.clear_heartbeats();
+}
+
+size_t snapshot(Drone *out, size_t cap)
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    return g_table.snapshot(out, cap);
+}
+
+}  // namespace station

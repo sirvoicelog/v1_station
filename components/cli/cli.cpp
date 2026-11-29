@@ -1,23 +1,44 @@
-#include <esp_console.h>
-#include <cstdio>
-#include <cmath>
-#include <array>
-#include <vector>
-#include <optional>
-#include <algorithm>
-
 #include "cli.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_console.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+#include "cli_parse.hpp"
 #include "comms.hpp"
 #include "comms_wrapper.hpp"
-#include "protocol.hpp"
 #include "config.hpp"
+#include "protocol.hpp"
+#include "station.hpp"
 
 namespace cli {
 
 namespace {
 
+constexpr const char *TAG  = "cli";
+constexpr const char *kAll = "all";   // reserved target: every alias
+
+// ---- Name -> enum tables for `local` (command and subcommands) ----
 enum class LocalCommands : uint8_t {
     Alias = 0,
+    Heartbeat,
+    Status,
+    Stats,
     Config,
     COUNT
 };
@@ -27,30 +48,104 @@ enum class AliasSubcommand : uint8_t {
     List,
     COUNT
 };
-
 enum class ConfigSubcommand : uint8_t {
     Test = 0,
     COUNT
 };
 
-constexpr std::array<std::pair<std::string_view, LocalCommands>, static_cast<size_t>(LocalCommands ::COUNT)> commandTable = {{
-    {"alias",   LocalCommands::Alias},
+// ---- Name -> enum tables for `drone` (command and subcommands) ----
+enum class DroneCommands : uint8_t {
+    Motion = 0,
+    MotionRaw,
+    SensorReq,
+    Heartbeat,
+    COUNT
+};
+enum class MotionSubcommand : uint8_t {
+    Arm = 0,
+    Disarm,
+    Cut,
+    Launch,
+    Land,
+    Hover,
+    SetAltitude,
+    SetYaw,
+    MoveTo,
+    AbsMoveTo,
+    COUNT
+};
+enum class MotionRawSubcommand : uint8_t {
+    SetRates = 0,
+    SetAttitude,
+    SetVelocity,
+    COUNT
+};
+enum class SensorReqSubcommand : uint8_t {
+    RequestData = 0,
+    Restart,
+    COUNT
+};
+enum class HeartbeatSubcommand : uint8_t {
+    Request = 0,
+    COUNT
+};
+
+constexpr std::array<std::pair<std::string_view, LocalCommands>, static_cast<size_t>(LocalCommands::COUNT)> commandTable = {{
+    {"alias",     LocalCommands::Alias},
+    {"heartbeat", LocalCommands::Heartbeat},
+    {"status",    LocalCommands::Status},
+    {"stats",     LocalCommands::Stats},
     {"config",    LocalCommands::Config},
 }};
 
 constexpr std::array<std::pair<std::string_view, AliasSubcommand>, static_cast<size_t>(AliasSubcommand::COUNT)> aliasSubcommandTable = {{
-    {"add",     AliasSubcommand::Add},
-    {"remove",  AliasSubcommand::Remove},
-    {"list",    AliasSubcommand::List},
+    {"add",    AliasSubcommand::Add},
+    {"remove", AliasSubcommand::Remove},
+    {"list",   AliasSubcommand::List},
 }};
 
 constexpr std::array<std::pair<std::string_view, ConfigSubcommand>, static_cast<size_t>(ConfigSubcommand::COUNT)> configSubcommandTable = {{
-    {"test",    ConfigSubcommand::Test},
+    {"test", ConfigSubcommand::Test},
+}};
+
+constexpr std::array<std::pair<std::string_view, DroneCommands>, static_cast<size_t>(DroneCommands::COUNT)> droneCommandTable = {{
+    {"motion",     DroneCommands::Motion},
+    {"motion_raw", DroneCommands::MotionRaw},
+    {"sensor_req", DroneCommands::SensorReq},
+    {"heartbeat",  DroneCommands::Heartbeat},
+}};
+
+constexpr std::array<std::pair<std::string_view, MotionSubcommand>, static_cast<size_t>(MotionSubcommand::COUNT)> motionSubcommandTable = {{
+    {"arm",          MotionSubcommand::Arm},
+    {"disarm",       MotionSubcommand::Disarm},
+    {"cut",          MotionSubcommand::Cut},
+    {"launch",       MotionSubcommand::Launch},
+    {"land",         MotionSubcommand::Land},
+    {"hover",        MotionSubcommand::Hover},
+    {"set_altitude", MotionSubcommand::SetAltitude},
+    {"set_yaw",      MotionSubcommand::SetYaw},
+    {"move_to",      MotionSubcommand::MoveTo},
+    {"abs_move_to",  MotionSubcommand::AbsMoveTo},
+}};
+
+constexpr std::array<std::pair<std::string_view, MotionRawSubcommand>, static_cast<size_t>(MotionRawSubcommand::COUNT)> motionRawSubcommandTable = {{
+    {"set_rates",    MotionRawSubcommand::SetRates},
+    {"set_attitude", MotionRawSubcommand::SetAttitude},
+    {"set_velocity", MotionRawSubcommand::SetVelocity},
+}};
+
+constexpr std::array<std::pair<std::string_view, SensorReqSubcommand>, static_cast<size_t>(SensorReqSubcommand::COUNT)> sensorReqSubcommandTable = {{
+    {"request_data", SensorReqSubcommand::RequestData},
+    {"restart",      SensorReqSubcommand::Restart},
+}};
+
+constexpr std::array<std::pair<std::string_view, HeartbeatSubcommand>, static_cast<size_t>(HeartbeatSubcommand::COUNT)> heartbeatSubcommandTable = {{
+    {"request", HeartbeatSubcommand::Request},
 }};
 
 template <typename Enum, size_t N>
 constexpr std::optional<Enum> convert_to_enum(
-    std::string_view s, 
+    std::string_view s,
     const std::array<std::pair<std::string_view, Enum>, N>& table) {
 
     const auto it = std::ranges::find(table, s, &std::pair<std::string_view, Enum>::first);
@@ -60,264 +155,541 @@ constexpr std::optional<Enum> convert_to_enum(
     return std::nullopt;
 }
 
+// Only touched from the console task (every command runs there), so no lock.
+std::vector<DroneAlias> g_aliases;
 
-std::vector<DroneAlias> g_drone_aliases = {
-    {"all", { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } },
-    { "drone1", { 0xAB, 0xCD, 0xEF, 0x00, 0x00, 0x00 } },  
-};
+// ---- Formatting -------------------------------------------------------------------
 
-} // namespace
+std::string mac_str(const cmd::Mac &m)
+{
+    char b[18];
+    std::snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+    return b;
+}
 
-bool add_alias(const std::string &name, const cmd::Mac &mac) {
-    if (name.empty()) {
+// "drone1 (AA:BB:..)" when the MAC has an alias, otherwise just the MAC.
+std::string label(const cmd::Mac &m)
+{
+    for (const DroneAlias &a : g_aliases) {
+        if (a.mac == m) return a.name + " (" + mac_str(m) + ")";
+    }
+    return mac_str(m);
+}
+
+void print_drone_usage()
+{
+    std::printf(
+        "usage: drone <alias|MAC|all> <cmd> <sub> [args...]\n"
+        "  cmd 1 Motion\n"
+        "      sub 1 Arm | 2 Disarm | 3 Cut | 4 Launch | 5 Land | 6 Hover      (no args)\n"
+        "      sub 7 SetAltitude <f> | 8 SetYaw <f>\n"
+        "      sub 9 MoveTo | 10 AbsMoveTo   <f> <f> <f> <f>\n"
+        "  cmd 5 MotionRaw\n"
+        "      sub 1 SetRates <roll> <pitch> <yaw> <thrust>\n"
+        "      sub 2 SetAttitude <qw> <qx> <qy> <qz> <thrust>\n"
+        "      sub 3 SetVelocity <vx> <vy> <vz> <yawrate>\n"
+        "  cmd 2 SensorReq\n"
+        "      sub 1 RequestData | 2 Restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
+        "  cmd 7 Heartbeat\n"
+        "      sub 1 Request   (ask the drone to answer; for keepalives use 'local heartbeat')\n");
+}
+
+void print_local_usage()
+{
+    std::printf(
+        "usage: local <command>\n"
+        "  alias add <name> <MAC> | alias remove <name> | alias list\n"
+        "  heartbeat                            list the drones being heartbeated\n"
+        "  heartbeat <alias|MAC|all> <on|off>   keepalive stream; a drone disarms without it\n"
+        "  heartbeat off                        stop every heartbeat\n"
+        "  status                               every drone: online, heartbeat, latest telemetry\n"
+        "  stats                                radio counters (why a packet did not arrive)\n"
+        "  config test\n");
+}
+
+// ---- Target lookup ----------------------------------------------------------------
+
+// Alias, then "AA:BB:CC:DD:EE:FF". "all" becomes every alias. Prints why when it fails.
+bool resolve_targets(const char *arg, std::vector<cmd::Mac> &out)
+{
+    out.clear();
+    if (std::strcmp(arg, kAll) == 0) {
+        for (const DroneAlias &a : g_aliases) out.push_back(a.mac);
+        if (out.empty()) {
+            std::printf("no aliases defined: add one with 'local alias add <name> <MAC>'\n");
+            return false;
+        }
+        return true;
+    }
+
+    cmd::Mac m = get_mac(arg);
+    if (!cmd::is_unicast(m) && !parse::to_mac(arg, m)) {
+        std::printf("unknown alias or invalid MAC: %s\n", arg);
         return false;
     }
-
-    for (auto &entry : g_drone_aliases) {
-        if (entry.name == name) {
-            entry.mac = mac;
-            return true;
-        }
+    if (!cmd::is_unicast(m)) {
+        std::printf("not a unicast MAC (broadcast, multicast and all-zero are refused): %s\n", arg);
+        return false;
     }
-
-    g_drone_aliases.push_back({name, mac});
+    out.push_back(m);
     return true;
 }
 
-cmd::Mac get_mac(const std::string &name) {
-    for (const auto &entry : g_drone_aliases) {
-        if (entry.name == name) {
-            return entry.mac;
+// ---- `drone` ----------------------------------------------------------------------
+
+enum class Kind { None, Float1, Float4, Float5, Sensor };
+
+int arg_count(Kind k)
+{
+    switch (k) {
+    case Kind::None:   return 0;
+    case Kind::Float1: return 1;
+    case Kind::Float4: return 4;
+    case Kind::Float5: return 5;
+    case Kind::Sensor: return 1;
+    }
+    return 0;
+}
+
+// What arguments a (cmd, sub) takes, or nullopt if the station does not send it.
+std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
+{
+    switch (c) {
+    case cmd::Cmd::Motion:
+        switch (static_cast<cmd::MotionType>(sub)) {
+        case cmd::MotionType::Arm:
+        case cmd::MotionType::Disarm:
+        case cmd::MotionType::Cut:
+        case cmd::MotionType::Launch:
+        case cmd::MotionType::Land:
+        case cmd::MotionType::Hover:       return Kind::None;
+        case cmd::MotionType::SetAltitude:
+        case cmd::MotionType::SetYaw:      return Kind::Float1;
+        case cmd::MotionType::MoveTo:
+        case cmd::MotionType::AbsMoveTo:   return Kind::Float4;
         }
+        break;
+    case cmd::Cmd::MotionRaw:
+        switch (static_cast<cmd::MotionRawType>(sub)) {
+        case cmd::MotionRawType::SetRates:
+        case cmd::MotionRawType::SetVelocity: return Kind::Float4;
+        case cmd::MotionRawType::SetAttitude: return Kind::Float5;
+        }
+        break;
+    case cmd::Cmd::SensorReq:
+        switch (static_cast<cmd::SensorAction>(sub)) {
+        case cmd::SensorAction::RequestData:
+        case cmd::SensorAction::Restart:   return Kind::Sensor;
+        }
+        break;
+    case cmd::Cmd::Heartbeat:
+        if (sub == static_cast<uint8_t>(cmd::HeartbeatType::Request)) return Kind::None;
+        break;   // Send is the keepalive: 'local heartbeat'
+    default:
+        break;
+    }
+    return std::nullopt;
+}
+
+const char *result_text(cli_err_t r)
+{
+    switch (r) {
+    case cli_err_t::Executed:    return "queued";
+    case cli_err_t::Failed:      return "FAILED: TX queue full";
+    case cli_err_t::InvalidArgs: return "REJECTED: invalid arguments";
+    }
+    return "?";
+}
+
+bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &out_cmd, uint8_t &out_sub)
+{
+    switch (convert_to_enum<DroneCommands>(cmd_arg, droneCommandTable).value_or(DroneCommands::COUNT)) {
+    case DroneCommands::Motion: {
+        out_cmd = cmd::Cmd::Motion;
+        switch (convert_to_enum<MotionSubcommand>(sub_arg, motionSubcommandTable).value_or(MotionSubcommand::COUNT)) {
+        case MotionSubcommand::Arm:         out_sub = static_cast<uint8_t>(cmd::MotionType::Arm);         return true;
+        case MotionSubcommand::Disarm:      out_sub = static_cast<uint8_t>(cmd::MotionType::Disarm);      return true;
+        case MotionSubcommand::Cut:         out_sub = static_cast<uint8_t>(cmd::MotionType::Cut);         return true;
+        case MotionSubcommand::Launch:      out_sub = static_cast<uint8_t>(cmd::MotionType::Launch);      return true;
+        case MotionSubcommand::Land:        out_sub = static_cast<uint8_t>(cmd::MotionType::Land);        return true;
+        case MotionSubcommand::Hover:       out_sub = static_cast<uint8_t>(cmd::MotionType::Hover);       return true;
+        case MotionSubcommand::SetAltitude: out_sub = static_cast<uint8_t>(cmd::MotionType::SetAltitude); return true;
+        case MotionSubcommand::SetYaw:      out_sub = static_cast<uint8_t>(cmd::MotionType::SetYaw);      return true;
+        case MotionSubcommand::MoveTo:      out_sub = static_cast<uint8_t>(cmd::MotionType::MoveTo);      return true;
+        case MotionSubcommand::AbsMoveTo:   out_sub = static_cast<uint8_t>(cmd::MotionType::AbsMoveTo);   return true;
+        case MotionSubcommand::COUNT:       break;
+        }
+        return false;
+    }
+    case DroneCommands::MotionRaw: {
+        out_cmd = cmd::Cmd::MotionRaw;
+        switch (convert_to_enum<MotionRawSubcommand>(sub_arg, motionRawSubcommandTable).value_or(MotionRawSubcommand::COUNT)) {
+        case MotionRawSubcommand::SetRates:    out_sub = static_cast<uint8_t>(cmd::MotionRawType::SetRates);    return true;
+        case MotionRawSubcommand::SetAttitude: out_sub = static_cast<uint8_t>(cmd::MotionRawType::SetAttitude); return true;
+        case MotionRawSubcommand::SetVelocity: out_sub = static_cast<uint8_t>(cmd::MotionRawType::SetVelocity); return true;
+        case MotionRawSubcommand::COUNT:       break;
+        }
+        return false;
+    }
+    case DroneCommands::SensorReq: {
+        out_cmd = cmd::Cmd::SensorReq;
+        switch (convert_to_enum<SensorReqSubcommand>(sub_arg, sensorReqSubcommandTable).value_or(SensorReqSubcommand::COUNT)) {
+        case SensorReqSubcommand::RequestData: out_sub = static_cast<uint8_t>(cmd::SensorAction::RequestData); return true;
+        case SensorReqSubcommand::Restart:     out_sub = static_cast<uint8_t>(cmd::SensorAction::Restart);     return true;
+        case SensorReqSubcommand::COUNT:       break;
+        }
+        return false;
+    }
+    case DroneCommands::Heartbeat: {
+        out_cmd = cmd::Cmd::Heartbeat;
+        switch (convert_to_enum<HeartbeatSubcommand>(sub_arg, heartbeatSubcommandTable).value_or(HeartbeatSubcommand::COUNT)) {
+        case HeartbeatSubcommand::Request: out_sub = static_cast<uint8_t>(cmd::HeartbeatType::Request); return true;
+        case HeartbeatSubcommand::COUNT:   break;
+        }
+        return false;
+    }
+    case DroneCommands::COUNT:
+        break;
+    }
+    return false;
+}
+
+int cmd_drone(int argc, char **argv)
+{
+    if (argc < 4) { print_drone_usage(); return 1; }
+
+    cmd::Cmd c = cmd::Cmd::Motion;
+    uint8_t sub = 0;
+    if (!resolve_drone_cmd_sub(argv[2], argv[3], c, sub)) {
+        std::printf("unsupported command: %s %s\n", argv[2], argv[3]);
+        print_drone_usage();
+        return 1;
+    }
+
+    const std::optional<Kind> kind = kind_of(c, sub);
+    if (!kind) {
+        std::printf("unsupported command: %s %s\n", argv[2], argv[3]);
+        print_drone_usage();
+        return 1;
+    }
+    if (argc != 4 + arg_count(*kind)) {
+        std::printf("%s %s takes %d argument(s), got %d\n", argv[2], argv[3], arg_count(*kind), argc - 4);
+        print_drone_usage();
+        return 1;
+    }
+
+    float   f[5]   = { NAN, NAN, NAN, NAN, NAN };
+    uint8_t sensor = UINT8_MAX;   // UINT8_MAX = "not given" to CommsWrapper
+    const int nf = (*kind == Kind::Sensor) ? 0 : arg_count(*kind);
+    for (int i = 0; i < nf; i++) {
+        if (!parse::to_float(argv[4 + i], f[i])) {
+            std::printf("not a number: %s\n", argv[4 + i]);
+            return 1;
+        }
+    }
+    if (*kind == Kind::Sensor) {
+        int s = 0;
+        if (!parse::to_int(argv[4], 1, 6, s)) {
+            std::printf("sensor must be 1..6 (1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp): %s\n", argv[4]);
+            return 1;
+        }
+        sensor = static_cast<uint8_t>(s);
+    }
+
+    std::vector<cmd::Mac> targets;
+    if (!resolve_targets(argv[1], targets)) return 1;
+
+    // One unicast per drone. "all" is just every alias in turn: there is no broadcast, so a
+    // command only ever reaches drones that were named (or aliased).
+    CommsWrapper wrapper;
+    int rc = 0;
+    for (const cmd::Mac &mac : targets) {
+        const cli_err_t r = wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries,
+                                            nf > 0 ? f : nullptr, sensor);
+        std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
+        if (r != cli_err_t::Executed) rc = 1;
+    }
+    return rc;
+}
+
+// ---- `local` ----------------------------------------------------------------------
+
+int local_alias(int argc, char **argv)
+{
+    if (argc < 3) { print_local_usage(); return 1; }
+
+    switch (convert_to_enum<AliasSubcommand>(argv[2], aliasSubcommandTable).value_or(AliasSubcommand::COUNT)) {
+    case AliasSubcommand::Add: {
+        if (argc != 5) { print_local_usage(); return 1; }
+        cmd::Mac mac{};
+        if (!parse::to_mac(argv[4], mac)) {
+            std::printf("invalid MAC address: %s\n", argv[4]);
+            return 1;
+        }
+        if (!add_alias(argv[3], mac)) {
+            std::printf("refused: the name must be non-empty, not '%s', and have no ':'; the MAC must be unicast\n", kAll);
+            return 1;
+        }
+        std::printf("alias %s -> %s\n", argv[3], mac_str(mac).c_str());
+        return 0;
+    }
+    case AliasSubcommand::Remove:
+        if (argc != 4) { print_local_usage(); return 1; }
+        remove_alias(argv[3]);
+        std::printf("removed alias %s\n", argv[3]);
+        return 0;
+    case AliasSubcommand::List:
+        if (argc != 3) { print_local_usage(); return 1; }
+        list_aliases();
+        return 0;
+    case AliasSubcommand::COUNT:
+        break;
+    }
+    std::printf("unsupported alias subcommand: %s\n", argv[2]);
+    return 1;
+}
+
+int local_config(int argc, char **argv)
+{
+    if (argc < 3) { print_local_usage(); return 1; }
+
+    switch (convert_to_enum<ConfigSubcommand>(argv[2], configSubcommandTable).value_or(ConfigSubcommand::COUNT)) {
+    case ConfigSubcommand::Test:
+        if (argc != 3) { print_local_usage(); return 1; }
+        std::printf("test\n");
+        return 0;
+    case ConfigSubcommand::COUNT:
+        break;
+    }
+    std::printf("unsupported config subcommand: %s\n", argv[2]);
+    return 1;
+}
+
+void print_heartbeat_list()
+{
+    std::vector<station::Drone> drones(cfg::kMaxDrones);
+    drones.resize(station::snapshot(drones.data(), drones.size()));
+    int n = 0;
+    for (const station::Drone &d : drones) {
+        if (!d.heartbeat) continue;
+        std::printf("  %s: heartbeat ON\n", label(d.mac).c_str());
+        ++n;
+    }
+    if (n == 0) std::printf("  no heartbeats running\n");
+}
+
+int local_heartbeat(int argc, char **argv)
+{
+    if (argc == 2) { print_heartbeat_list(); return 0; }   // what is running right now
+
+    // `local heartbeat off` is what people type to stop it: take it as "all".
+    if (argc == 3 && std::strcmp(argv[2], "off") == 0) {
+        station::clear_heartbeats();
+        std::printf("heartbeats off for every drone\n");
+        return 0;
+    }
+    if (argc == 3 && std::strcmp(argv[2], "on") == 0) {
+        std::printf("which drone? local heartbeat <alias|MAC|all> on\n");
+        return 1;
+    }
+    if (argc != 4) { print_local_usage(); return 1; }
+
+    bool on;
+    if      (std::strcmp(argv[3], "on")  == 0) on = true;
+    else if (std::strcmp(argv[3], "off") == 0) on = false;
+    else { print_local_usage(); return 1; }
+
+    if (!on && std::strcmp(argv[2], kAll) == 0) {   // also drones that were enabled by MAC only
+        station::clear_heartbeats();
+        std::printf("heartbeats off for every drone\n");
+        return 0;
+    }
+
+    std::vector<cmd::Mac> targets;
+    if (!resolve_targets(argv[2], targets)) return 1;
+
+    int rc = 0;
+    for (const cmd::Mac &mac : targets) {
+        if (station::set_heartbeat(mac, on)) {
+            std::printf("  %s: heartbeat %s\n", label(mac).c_str(), on ? "ON" : "off");
+        } else {
+            std::printf("  %s: FAILED (drone table full)\n", label(mac).c_str());
+            rc = 1;
+        }
+    }
+    return rc;
+}
+
+long long age_ms(int64_t now_us, int64_t then_us) { return static_cast<long long>((now_us - then_us) / 1000); }
+
+int local_status(int argc, char **)
+{
+    if (argc != 2) { print_local_usage(); return 1; }
+
+    std::vector<station::Drone> drones(cfg::kMaxDrones);
+    drones.resize(station::snapshot(drones.data(), drones.size()));
+    const int64_t now = esp_timer_get_time();
+
+    using ST = cmd::SensorType;
+    for (const station::Drone &d : drones) {
+        char last[32] = "never heard";   // heartbeats can be enabled for a drone before it has spoken
+        if (d.rx_total > 0) std::snprintf(last, sizeof(last), "last rx %lld ms ago", age_ms(now, d.last_rx_us));
+        std::printf("%s  %s  heartbeat %s  %s  %u pkts\n",
+                    label(d.mac).c_str(), d.online ? "ONLINE" : "OFFLINE", d.heartbeat ? "ON" : "off",
+                    last, static_cast<unsigned>(d.rx_total));
+
+        auto n  = [&](ST t) { return static_cast<unsigned>(d.count[static_cast<size_t>(t)]); };
+        auto ag = [&](ST t) { return age_ms(now, d.sample_us[static_cast<size_t>(t)]); };
+
+        if (n(ST::Imu))
+            std::printf("    imu   n=%u age %lld ms  rpy[%.1f %.1f %.1f] gyro[%.1f %.1f %.1f] acc[%.2f %.2f %.2f]\n",
+                        n(ST::Imu), ag(ST::Imu), d.imu.rpy[0], d.imu.rpy[1], d.imu.rpy[2],
+                        d.imu.gyro[0], d.imu.gyro[1], d.imu.gyro[2], d.imu.acc[0], d.imu.acc[1], d.imu.acc[2]);
+        if (n(ST::Flow))
+            std::printf("    flow  n=%u age %lld ms  dist %d mm  quality range %u flow %u  v(%.2f, %.2f)\n",
+                        n(ST::Flow), ag(ST::Flow), static_cast<int>(d.flow.dist_mm),
+                        static_cast<unsigned>(d.flow.range_q), static_cast<unsigned>(d.flow.flow_q),
+                        d.flow.vx, d.flow.vy);
+        if (n(ST::Tof))
+            std::printf("    tof   n=%u age %lld ms  %u/64 zones valid, nearest %u mm\n",
+                        n(ST::Tof), ag(ST::Tof), static_cast<unsigned>(d.tof_valid),
+                        static_cast<unsigned>(d.tof_nearest_mm));
+        if (n(ST::Voltage))
+            std::printf("    batt  n=%u age %lld ms  %.2f V\n", n(ST::Voltage), ag(ST::Voltage), d.batt.value);
+        if (n(ST::Temp))
+            std::printf("    temp  n=%u age %lld ms  %.1f C\n", n(ST::Temp), ag(ST::Temp), d.temp.value);
+    }
+
+    // Aliases the station has never heard from (and never enabled heartbeats for).
+    bool any_silent = false;
+    for (const DroneAlias &a : g_aliases) {
+        const bool known = std::any_of(drones.begin(), drones.end(),
+                                       [&](const station::Drone &d) { return d.mac == a.mac; });
+        if (known) continue;
+        std::printf("%s  never heard\n", label(a.mac).c_str());
+        any_silent = true;
+    }
+    if (drones.empty() && !any_silent) std::printf("no drones yet\n");
+    return 0;
+}
+
+int local_stats(int argc, char **)
+{
+    if (argc != 2) { print_local_usage(); return 1; }
+
+    comms::Stats s;
+    comms::get_stats(s);
+    std::printf("this station: %s\n", mac_str(comms::own_mac()).c_str());
+    std::printf("rx: ok %u  bad_packet %u  not_for_me %u  wrong_direction %u  unpaired %u  stale %u  peer_table_full %u  queue_full %u\n",
+                static_cast<unsigned>(s.rx_ok), static_cast<unsigned>(s.rx_bad_packet),
+                static_cast<unsigned>(s.rx_not_for_me), static_cast<unsigned>(s.rx_wrong_direction),
+                static_cast<unsigned>(s.rx_unpaired), static_cast<unsigned>(s.rx_stale),
+                static_cast<unsigned>(s.rx_peer_table_full), static_cast<unsigned>(s.rx_queue_full));
+    std::printf("tx: ok %u  failed %u (no ACK)  rejected %u\n",
+                static_cast<unsigned>(s.tx_ok), static_cast<unsigned>(s.tx_failed),
+                static_cast<unsigned>(s.tx_rejected));
+    return 0;
+}
+
+int cmd_local(int argc, char **argv)
+{
+    if (argc < 2) { print_local_usage(); return 1; }
+
+    switch (convert_to_enum<LocalCommands>(argv[1], commandTable).value_or(LocalCommands::COUNT)) {
+    case LocalCommands::Alias:     return local_alias(argc, argv);
+    case LocalCommands::Heartbeat: return local_heartbeat(argc, argv);
+    case LocalCommands::Status:    return local_status(argc, argv);
+    case LocalCommands::Stats:     return local_stats(argc, argv);
+    case LocalCommands::Config:    return local_config(argc, argv);
+    case LocalCommands::COUNT:     break;
+    }
+    std::printf("unsupported local command: %s\n", argv[1]);
+    print_local_usage();
+    return 1;
+}
+
+void register_commands()
+{
+    esp_console_cmd_t drone{};
+    drone.command = "drone";
+    drone.help    = "send a command to a drone, or to every alias with 'all' (no arguments: usage)";
+    drone.hint    = nullptr;
+    drone.func    = cmd_drone;
+    ESP_ERROR_CHECK(esp_console_cmd_register(&drone));
+
+    esp_console_cmd_t local{};
+    local.command = "local";
+    local.help    = "the station itself: aliases, heartbeats, status, radio stats (no arguments: usage)";
+    local.hint    = nullptr;
+    local.func    = cmd_local;
+    ESP_ERROR_CHECK(esp_console_cmd_register(&local));
+}
+
+}  // namespace
+
+// ---- Public API -------------------------------------------------------------------
+
+bool add_alias(const std::string &name, const cmd::Mac &mac)
+{
+    if (name.empty() || name == kAll || name.find(':') != std::string::npos) return false;
+    if (!cmd::is_unicast(mac)) return false;
+
+    for (DroneAlias &a : g_aliases) {
+        if (a.name == name) {
+            // Re-pointed: the old MAC would keep its heartbeat with no name left to stop it by.
+            if (!(a.mac == mac)) station::set_heartbeat(a.mac, false);
+            a.mac = mac;
+            return true;
+        }
+    }
+    g_aliases.push_back({name, mac});
+    return true;
+}
+
+cmd::Mac get_mac(const std::string &name)
+{
+    for (const DroneAlias &a : g_aliases) {
+        if (a.name == name) return a.mac;
     }
     return {};
 }
 
-void remove_alias(const std::string &name) {
-    g_drone_aliases.erase(
-        std::remove_if(g_drone_aliases.begin(), g_drone_aliases.end(),
-            [&name](const DroneAlias &entry) { return entry.name == name; }),
-        g_drone_aliases.end()
-    );
+void remove_alias(const std::string &name)
+{
+    // Same reason: stop its heartbeat before the name that could stop it is gone.
+    const cmd::Mac mac = get_mac(name);
+    if (cmd::is_unicast(mac)) station::set_heartbeat(mac, false);
+
+    g_aliases.erase(std::remove_if(g_aliases.begin(), g_aliases.end(),
+                                   [&name](const DroneAlias &a) { return a.name == name; }),
+                    g_aliases.end());
 }
 
-void list_aliases() {
-    for (const auto &entry : g_drone_aliases) {
-        printf("  %s: %02X:%02X:%02X:%02X:%02X:%02X\n", entry.name.data(),
-               entry.mac[0], entry.mac[1], entry.mac[2], entry.mac[3], entry.mac[4], entry.mac[5]);
+void list_aliases()
+{
+    if (g_aliases.empty()) std::printf("  (none)\n");
+    for (const DroneAlias &a : g_aliases) {
+        std::printf("  %s: %s\n", a.name.c_str(), mac_str(a.mac).c_str());
     }
 }
 
-void start() {
-    esp_console_config_t console_config{};
-    console_config.max_cmdline_length = 256;
-    console_config.max_cmdline_args = 8;
+void start()
+{
+    // The REPL reads whichever console menuconfig selected (UART, USB-Serial-JTAG or USB CDC).
+    // new_repl_stdio() initialises the console itself, so there is no esp_console_init() here.
+    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_config.prompt             = "station> ";
+    repl_config.max_cmdline_length = 256;
+    repl_config.task_stack_size    = cfg::kReplStack;   // float printf in 'local status' is stack hungry
 
-    esp_console_init(&console_config);
+    esp_console_repl_t *repl = nullptr;
+    ESP_ERROR_CHECK(esp_console_new_repl_stdio(&repl_config, &repl));
 
-    esp_console_cmd_t drone{};
-    drone.command = "drone";
-    drone.help = "lock in gng";
-    drone.hint = NULL;
-    drone.func = [](int argc, char **argv) -> int {
-        if (argc < 4) {
-            printf("idk some hint add later gl bro\n");
-            return 1;
-        }
+    ESP_ERROR_CHECK(esp_console_register_help_command());
+    register_commands();
 
-        cmd::Mac mac = get_mac(argv[1]);
-        if (mac == cmd::Mac{}) {
-            unsigned int b[6];
-            if (std::sscanf(argv[1], "%x:%x:%x:%x:%x:%x",
-                            &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-                for (int i = 0; i < 6; ++i) {
-                    mac[i] = static_cast<uint8_t>(b[i]);
-                }
-            } else {
-                printf("Unknown alias or invalid MAC: %s\n", argv[1]);
-                return 1;
-            }
-        }
-
-        cmd::Cmd c = static_cast<cmd::Cmd>(std::stoi(argv[2]));
-        uint8_t sub = static_cast<uint8_t>(std::stoi(argv[3]));
-        
-        CommsWrapper comms_wrapper;
-        switch (c) {
-            case cmd::Cmd::Motion:
-                switch (static_cast<cmd::MotionType>(sub)) {
-                    case cmd::MotionType::Arm:
-                    case cmd::MotionType::Disarm:
-                    case cmd::MotionType::Cut:
-                    case cmd::MotionType::Launch:
-                    case cmd::MotionType::Land:
-                    case cmd::MotionType::Hover:{
-                        if (argc != 4) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries);
-                        break;
-                    }
-                    case cmd::MotionType::SetAltitude:
-                    case cmd::MotionType::SetYaw: {
-                        if (argc != 5) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        float args[5] = { std::stof(argv[4]), NAN, NAN, NAN, NAN };
-                        comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries, args);
-                        break;
-                    }
-                    case cmd::MotionType::MoveTo:
-                    case cmd::MotionType::AbsMoveTo: {
-                        if (argc != 8) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        float args[5] = { std::stof(argv[4]), std::stof(argv[5]), std::stof(argv[6]), std::stof(argv[7]), NAN };
-                        comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries, args);
-                        break;
-                    }
-                    default:
-                        printf("Unsupported motion subcommand: %d\n", static_cast<int>(sub));
-                        return 1;
-                }
-                break;
-            case cmd::Cmd::MotionRaw:
-                switch (static_cast<cmd::MotionRawType>(sub)) {
-                    case cmd::MotionRawType::SetRates:
-                    case cmd::MotionRawType::SetVelocity:
-                    case cmd::MotionRawType::SetAttitude: {
-                        if (argc != 9) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        float args[5] = { std::stof(argv[4]), std::stof(argv[5]), std::stof(argv[6]), std::stof(argv[7]), std::stof(argv[8]) };
-                        comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries, args);
-                        break;
-                    }
-                    default:
-                        printf("Unsupported motion raw subcommand: %d\n", static_cast<int>(sub));
-                        return 1;
-                }
-                break;
-            case cmd::Cmd::SensorReq:
-                switch (static_cast<cmd::SensorAction>(sub)) {
-                    case cmd::SensorAction::RequestData:
-                    case cmd::SensorAction::Restart: {
-                        if (argc != 5) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries, nullptr, static_cast<uint8_t>(std::stoi(argv[4])));
-                        break;
-                    }
-                    default:
-                        printf("Unsupported sensor request subcommand: %d\n", static_cast<int>(sub));
-                        return 1;
-                }
-                break;
-            case cmd::Cmd::Heartbeat: {
-                if (argc != 4) {
-                    printf("idk some hint add later gl bro\n");
-                    return 1;
-                }
-                comms_wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries);
-                break;
-            }
-            default:
-                printf("Unsupported command: %d\n", static_cast<int>(c));
-                return 1;
-        }
-
-        return 0;
-    };
-
-    esp_console_cmd_t local{};
-    local.command = "local";
-    local.help = "lock in gng 2: electric boogaloo";
-    local.hint = NULL;
-    local.func = [](int argc, char **argv) -> int {
-        if (argc < 3) {
-            printf("idk some hint add later gl bro\n");
-            return 1;
-        }
-        switch (convert_to_enum<LocalCommands>(argv[1], commandTable).value_or(LocalCommands::COUNT)) {
-            case cli::LocalCommands::Alias: {
-                switch (convert_to_enum<AliasSubcommand>(argv[2], aliasSubcommandTable).value_or(AliasSubcommand::COUNT)) {
-                    case cli::AliasSubcommand::Add: {
-                        if (argc != 5) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        cmd::Mac mac;
-                        unsigned int b[6];
-                        if (std::sscanf(argv[4], "%x:%x:%x:%x:%x:%x",
-                                        &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-                            for (int i = 0; i < 6; ++i) {
-                                mac[i] = static_cast<uint8_t>(b[i]);
-                            }
-                            add_alias(argv[3], mac);
-                            printf("Added alias: %s -> %02X:%02X:%02X:%02X:%02X:%02X\n", argv[3],
-                                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-                        } else {
-                            printf("Invalid MAC address format: %s\n", argv[4]);
-                            return 1;
-                        }
-                        break;
-                    }
-                    case cli::AliasSubcommand::Remove: {
-                        if (argc != 4) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        remove_alias(argv[3]);
-                        printf("Removed alias: %s\n", argv[3]);
-                        break;
-                    }
-                    case cli::AliasSubcommand::List: {
-                        if (argc != 3) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        list_aliases();
-                        break;
-                    }
-                    case cli::AliasSubcommand::COUNT:
-                    default:
-                        printf("Unsupported alias subcommand: %s\n", argv[2]);
-                        return 1;
-                }
-                break;
-            }
-            case cli::LocalCommands::Config: {
-                switch (convert_to_enum<ConfigSubcommand>(argv[2], configSubcommandTable).value_or(ConfigSubcommand::COUNT)) {
-                    case cli::ConfigSubcommand::Test: {
-                        if (argc != 3) {
-                            printf("idk some hint add later gl bro\n");
-                            return 1;
-                        }
-                        printf("test\n");
-                        break;
-                    }
-                    case cli::ConfigSubcommand::COUNT:
-                    default:
-                        printf("Unsupported config subcommand: %s\n", argv[2]);
-                        return 1;
-                }
-                break;
-            }
-            case cli::LocalCommands::COUNT:
-            default:
-                printf("Unsupported local command: %s\n", argv[1]);
-                return 1;
-        }
-        return 0;
-    };
-
-    esp_console_cmd_register(&drone);
-    esp_console_cmd_register(&local);
+    ESP_ERROR_CHECK(esp_console_start_repl(repl));   // creates the REPL task and returns
+    ESP_LOGI(TAG, "console ready: try 'help' or 'local status'");
 }
 
-} // namespace cli
+}  // namespace cli

@@ -62,7 +62,7 @@ public:
         init_espnow();
 
         xTaskCreatePinnedToCore(&EspNowNode::sender_task, "espnow_tx", cfg::kStackDefault,
-                                this, cfg::kCommsTxPrio, &sender_, cfg::kSensorCore);
+                                this, cfg::kCommsTxPrio, &sender_, cfg::kCommsCore);
     }
 
     // Non-blocking. Safe to call from any task (not from an ISR).

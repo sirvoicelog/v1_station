@@ -1,6 +1,6 @@
 idf_component_register(
     SRCS "cli.cpp"
     INCLUDE_DIRS "include"
-    REQUIRES console
-    PRIV_REQUIRES protocol comms motors telem config freertos esp_timer comms_wrapper
+    REQUIRES console protocol
+    PRIV_REQUIRES comms comms_wrapper station config freertos esp_timer
 )

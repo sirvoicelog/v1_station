@@ -58,7 +58,7 @@ inline sendq::PushResult send_cmd_raw(const Mac &dest, cmd::Cmd c, uint8_t sub,
                                       const void *body, size_t len,
                                       sendq::Priority prio, uint8_t retries = 0)
 {
-    //if (!cmd::is_unicast(dest)) return sendq::PushResult::Invalid;
+    if (!cmd::is_unicast(dest)) return sendq::PushResult::Invalid;   // checked first: don't burn a counter
     uint8_t buf[cmd::kMaxPacket];
     const size_t n = cmd::build_raw(buf, sizeof(buf), c, sub, next_counter(c), body, len);
     if (n == 0) return sendq::PushResult::Invalid;

@@ -14,5 +14,5 @@
     "--compile-commands-dir=c:\\Users\\sirvo\\Projects\\ESP Projects\\TestSensors\\build"
   ],
   "idf.flashType": "UART",
-  "idf.port": "COM3"
+  "idf.port": "COM8"
 }
