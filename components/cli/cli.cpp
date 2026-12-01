@@ -65,7 +65,8 @@ enum class DroneCommands : uint8_t {
     COUNT
 };
 enum class MotionSubcommand : uint8_t {
-    Arm = 0,
+    Prearm = 0,
+    Arm,
     Disarm,
     Cut,
     Launch,
@@ -125,6 +126,7 @@ constexpr std::array<std::pair<std::string_view, DroneCommands>, static_cast<siz
 }};
 
 constexpr std::array<std::pair<std::string_view, MotionSubcommand>, static_cast<size_t>(MotionSubcommand::COUNT)> motionSubcommandTable = {{
+    {"prearm",       MotionSubcommand::Prearm},
     {"arm",          MotionSubcommand::Arm},
     {"disarm",       MotionSubcommand::Disarm},
     {"cut",          MotionSubcommand::Cut},
@@ -262,7 +264,8 @@ void print_drone_usage()
 {
     std::printf(
         "usage: drone <alias|MAC|all> <command> <sub> [args...]\n"
-        "  motion      arm | disarm | cut | launch | land | hover        (no args)\n"
+        "  motion      prearm | arm | disarm | cut | launch | land | hover   (no args)\n"
+        "              (prearm needs a live heartbeat; arm only works after prearm and spins the motors)\n"
         "              set_altitude <f> | set_yaw <f>\n"
         "              move_to | abs_move_to   <f> <f> <f> <f>\n"
         "  motion_raw  set_rates <roll> <pitch> <yaw> <thrust>\n"
@@ -271,7 +274,7 @@ void print_drone_usage()
         "  sensor_req  request_data | restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
         "  heartbeat   request   (one ping; for keepalives use 'local heartbeat')\n"
         "request_data and heartbeat request wait for the drone's answer and print it.\n"
-        "also the test one yea do like drone d test test or sm idk \n"
+        "  test        test   (starts the drone's built-in test macro)\n"
     );
 }
 
@@ -338,6 +341,7 @@ std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
     switch (c) {
     case cmd::Cmd::Motion:
         switch (static_cast<cmd::MotionType>(sub)) {
+        case cmd::MotionType::Prearm:
         case cmd::MotionType::Arm:
         case cmd::MotionType::Disarm:
         case cmd::MotionType::Cut:
@@ -391,6 +395,7 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
     case DroneCommands::Motion: {
         out_cmd = cmd::Cmd::Motion;
         switch (convert_to_enum<MotionSubcommand>(sub_arg, motionSubcommandTable).value_or(MotionSubcommand::COUNT)) {
+        case MotionSubcommand::Prearm:      out_sub = static_cast<uint8_t>(cmd::MotionType::Prearm);      return true;
         case MotionSubcommand::Arm:         out_sub = static_cast<uint8_t>(cmd::MotionType::Arm);         return true;
         case MotionSubcommand::Disarm:      out_sub = static_cast<uint8_t>(cmd::MotionType::Disarm);      return true;
         case MotionSubcommand::Cut:         out_sub = static_cast<uint8_t>(cmd::MotionType::Cut);         return true;

@@ -62,6 +62,7 @@ private:
     const void *body_ptr_ = nullptr;
     sendq::PushResult handle_motion(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float floatArgs[5]) {
         switch (static_cast<cmd::MotionType>(sub)) {
+            case cmd::MotionType::Prearm:
             case cmd::MotionType::Arm:
             case cmd::MotionType::Disarm:
             case cmd::MotionType::Cut:

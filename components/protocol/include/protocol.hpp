@@ -24,7 +24,7 @@ inline bool is_unicast(const Mac &m)
     return false;
 }
 
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;   // bump whenever an enum value or body layout changes: boards that disagree then drop each other's packets (rx_bad_packet) instead of misreading them
 constexpr size_t  kTagLen  = 0;       // becomes 8 when the tag is added
 constexpr size_t  kMaxBody = 160;     // largest body is TofBody (132)
 
@@ -38,8 +38,8 @@ static_assert(static_cast<size_t>(Cmd::Test) < kNumCmds, "kNumCmds too small for
 enum class TestType : uint8_t { Test = 1 };
 enum class HeartbeatType : uint8_t { Request = 1, Send = 2 };
 enum class MotionType : uint8_t {
-    Arm = 1, Disarm = 2, Cut = 3, Launch = 4, Land = 5, Hover = 6,
-    SetAltitude = 7, SetYaw = 8, MoveTo = 9, AbsMoveTo = 10
+    Prearm = 1, Arm = 2, Disarm = 3, Cut = 4, Launch = 5, Land = 6, Hover = 7,
+    SetAltitude = 8, SetYaw = 9, MoveTo = 10, AbsMoveTo = 11
 };
 enum class SensorType   : uint8_t { Imu = 1, Flow = 2, Tof = 3, Uwb = 4, Voltage = 5, Temp = 6 };
 enum class SensorAction : uint8_t { RequestData = 1, Restart = 2 };
@@ -126,7 +126,7 @@ constexpr int body_size(Cmd c, uint8_t sub)
     switch (c) {
     case Cmd::Motion:
         switch (static_cast<MotionType>(sub)) {
-        case MotionType::Arm:       case MotionType::Disarm: case MotionType::Hover:
+        case MotionType::Prearm:    case MotionType::Arm:       case MotionType::Disarm: case MotionType::Hover:
         case MotionType::Cut:       case MotionType::Launch: case MotionType::Land:
             return 0;
         case MotionType::SetAltitude:
