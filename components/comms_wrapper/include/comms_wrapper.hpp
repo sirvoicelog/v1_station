@@ -36,7 +36,8 @@ public:
                 r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);
                 break;
             case cmd::Cmd::Test:
-                if (sub != static_cast<uint8_t>(cmd::TestType::Test)) {
+                if (sub != static_cast<uint8_t>(cmd::TestType::Test) &&
+                    sub != static_cast<uint8_t>(cmd::TestType::Ramp)) {
                     return cli_err_t::InvalidArgs;
                 }
                 r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);

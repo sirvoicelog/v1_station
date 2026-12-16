@@ -96,6 +96,7 @@ enum class HeartbeatSubcommand : uint8_t {
 
 enum class TestSubcommand : uint8_t {
     Test = 0,
+    Ramp,
     COUNT
 };
 
@@ -156,6 +157,7 @@ constexpr std::array<std::pair<std::string_view, HeartbeatSubcommand>, static_ca
 
 constexpr std::array<std::pair<std::string_view, TestSubcommand>, static_cast<size_t>(TestSubcommand::COUNT)> testSubcommandTable = {{
     {"test", TestSubcommand::Test},
+    {"ramp", TestSubcommand::Ramp},
 }};
 
 template <typename Enum, size_t N>
@@ -274,7 +276,9 @@ void print_drone_usage()
         "  sensor_req  request_data | restart   <sensor: 1 imu, 2 flow, 3 tof, 4 uwb, 5 volt, 6 temp>\n"
         "  heartbeat   request   (one ping; for keepalives use 'local heartbeat')\n"
         "request_data and heartbeat request wait for the drone's answer and print it.\n"
-        "  test        test   (starts the drone's built-in test macro)\n"
+        "  test        test   spin the motors for a second (drone-side macro)\n"
+        "              ramp   raise all motors slowly until the drone moves; reports the duty\n"
+        "                     (props off or restrained; keep 'local heartbeat' on until it ends)\n"
     );
 }
 
@@ -371,7 +375,8 @@ std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
         if (sub == static_cast<uint8_t>(cmd::HeartbeatType::Request)) return Kind::None;
         break;   // Send is the keepalive: 'local heartbeat'
     case cmd::Cmd::Test:
-        if (sub == static_cast<uint8_t>(cmd::TestType::Test)) return Kind::None;
+        if (sub == static_cast<uint8_t>(cmd::TestType::Test) ||
+            sub == static_cast<uint8_t>(cmd::TestType::Ramp)) return Kind::None;
         break;
     default:
         break;
@@ -441,6 +446,7 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
         out_cmd = cmd::Cmd::Test;
         switch (convert_to_enum<TestSubcommand>(sub_arg, testSubcommandTable).value_or(TestSubcommand::COUNT)) {
         case TestSubcommand::Test: out_sub = static_cast<uint8_t>(cmd::TestType::Test); return true;
+        case TestSubcommand::Ramp: out_sub = static_cast<uint8_t>(cmd::TestType::Ramp); return true;
         case TestSubcommand::COUNT:   break;
         }
         return false;
