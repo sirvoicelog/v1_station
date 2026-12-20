@@ -97,6 +97,8 @@ enum class HeartbeatSubcommand : uint8_t {
 enum class TestSubcommand : uint8_t {
     Test = 0,
     Ramp,
+    Corner,
+    BiasCorner,
     COUNT
 };
 
@@ -158,6 +160,8 @@ constexpr std::array<std::pair<std::string_view, HeartbeatSubcommand>, static_ca
 constexpr std::array<std::pair<std::string_view, TestSubcommand>, static_cast<size_t>(TestSubcommand::COUNT)> testSubcommandTable = {{
     {"test", TestSubcommand::Test},
     {"ramp", TestSubcommand::Ramp},
+    {"corner", TestSubcommand::Corner},
+    {"bias_corner", TestSubcommand::BiasCorner},
 }};
 
 template <typename Enum, size_t N>
@@ -278,7 +282,11 @@ void print_drone_usage()
         "request_data and heartbeat request wait for the drone's answer and print it.\n"
         "  test        test   spin the motors for a second (drone-side macro)\n"
         "              ramp   raise all motors slowly until the drone moves; reports the duty\n"
-        "                     (props off or restrained; keep 'local heartbeat' on until it ends)\n"
+        "              corner ramp ONE motor at a time (m1..m4), pausing until the drone is flat again;\n"
+        "                     reports each lift duty and a multiplier per motor (takes about a minute)\n"
+        "              bias_corner  same, with the other three held near lift while one ramps (m1..m4);\n"
+        "                     a corner whose bias alone tips the drone is logged as 'bias tipped' (about 2 minutes)\n"
+        "              (ramp/corner/bias_corner: props off or restrained; keep 'local heartbeat' on until they end)\n"
     );
 }
 
@@ -376,7 +384,9 @@ std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
         break;   // Send is the keepalive: 'local heartbeat'
     case cmd::Cmd::Test:
         if (sub == static_cast<uint8_t>(cmd::TestType::Test) ||
-            sub == static_cast<uint8_t>(cmd::TestType::Ramp)) return Kind::None;
+            sub == static_cast<uint8_t>(cmd::TestType::Ramp) ||
+            sub == static_cast<uint8_t>(cmd::TestType::Corner) ||
+            sub == static_cast<uint8_t>(cmd::TestType::BiasCorner)) return Kind::None;
         break;
     default:
         break;
@@ -447,6 +457,8 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
         switch (convert_to_enum<TestSubcommand>(sub_arg, testSubcommandTable).value_or(TestSubcommand::COUNT)) {
         case TestSubcommand::Test: out_sub = static_cast<uint8_t>(cmd::TestType::Test); return true;
         case TestSubcommand::Ramp: out_sub = static_cast<uint8_t>(cmd::TestType::Ramp); return true;
+        case TestSubcommand::Corner: out_sub = static_cast<uint8_t>(cmd::TestType::Corner); return true;
+        case TestSubcommand::BiasCorner: out_sub = static_cast<uint8_t>(cmd::TestType::BiasCorner); return true;
         case TestSubcommand::COUNT:   break;
         }
         return false;
