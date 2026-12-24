@@ -27,6 +27,12 @@ void clear_heartbeats();
 void expect(const cmd::Mac &from, cmd::Cmd c, uint8_t sub);
 bool wait_reply(uint32_t timeout_ms, cmd::Message &out);
 
+// The drone that most recently asked a y/n question (the liftoff test's "apply est?"), so a bare
+// `y` or `n` knows whom it answers. False = nobody is waiting for an answer.
+bool pending_prompt(cmd::Mac &out);
+// Forget the question, but only if it was this drone's (it was answered, or a new test began).
+void clear_prompt(const cmd::Mac &drone);
+
 // Copy of the drone table (thread-safe). Returns how many entries were written.
 size_t snapshot(Drone *out, size_t cap);
 

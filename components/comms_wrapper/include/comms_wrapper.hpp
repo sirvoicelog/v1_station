@@ -36,13 +36,22 @@ public:
                 r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);
                 break;
             case cmd::Cmd::Test:
-                if (sub != static_cast<uint8_t>(cmd::TestType::Test) &&
-                    sub != static_cast<uint8_t>(cmd::TestType::Ramp) &&
-                    sub != static_cast<uint8_t>(cmd::TestType::Corner) &&
-                    sub != static_cast<uint8_t>(cmd::TestType::BiasCorner)) {
-                    return cli_err_t::InvalidArgs;
+                switch (static_cast<cmd::TestType>(sub)) {
+                    case cmd::TestType::Test:
+                    case cmd::TestType::Ramp:
+                    case cmd::TestType::Corner:
+                    case cmd::TestType::BiasCorner:
+                    case cmd::TestType::Liftoff:
+                    case cmd::TestType::Accept:     // "y" to the liftoff test's proposal
+                    case cmd::TestType::Decline:    // "n"
+                        break;
+                    default:
+                        return cli_err_t::InvalidArgs;
                 }
                 r = comms::send_cmd_raw(dest, cmd, sub, nullptr, 0, prio, retries);
+                break;
+            case cmd::Cmd::Config:
+                r = handle_config(sub, dest, prio, retries, args, intArg);
                 break;
             default:
                 r = sendq::PushResult::Invalid;
@@ -128,6 +137,37 @@ private:
         }
         return comms::send_cmd_raw(dest, cmd::Cmd::MotionRaw, sub, body_ptr_, static_cast<size_t>(cmd::body_size(cmd::Cmd::MotionRaw, sub)), prio, retries);
     }
+    // intArg is the cmd::Param key (SetParam, GetParam); floatArgs[0] is the value (SetParam).
+    sendq::PushResult handle_config(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const float floatArgs[5], const uint8_t intArg) {
+        switch (static_cast<cmd::ConfigType>(sub)) {
+            case cmd::ConfigType::SetParam: {
+                if (intArg == UINT8_MAX || std::isnan(floatArgs[0])) {
+                    return sendq::PushResult::Invalid;
+                }
+                cmd::SetParamBody body{ intArg, floatArgs[0] };
+                std::memcpy(body_buf, &body, sizeof(body));
+                body_ptr_ = body_buf;
+                break;
+            }
+            case cmd::ConfigType::GetParam: {
+                if (intArg == UINT8_MAX) {
+                    return sendq::PushResult::Invalid;
+                }
+                cmd::ParamKey body{ intArg };
+                std::memcpy(body_buf, &body, sizeof(body));
+                body_ptr_ = body_buf;
+                break;
+            }
+            case cmd::ConfigType::Reset: {
+                body_ptr_ = nullptr;
+                break;
+            }
+            default: {
+                return sendq::PushResult::Invalid;
+            }
+        }
+        return comms::send_cmd_raw(dest, cmd::Cmd::Config, sub, body_ptr_, static_cast<size_t>(cmd::body_size(cmd::Cmd::Config, sub)), prio, retries);
+    }
     sendq::PushResult handle_sensor_req(const uint8_t sub, cmd::Mac dest, sendq::Priority prio, uint8_t retries, const uint8_t intArg) {
         if (intArg == UINT8_MAX) {
             return sendq::PushResult::Invalid;
@@ -146,4 +186,4 @@ private:
         }
         return comms::send_cmd_raw(dest, cmd::Cmd::SensorReq, sub, body_ptr_, static_cast<size_t>(cmd::body_size(cmd::Cmd::SensorReq, sub)), prio, retries);
     }
-};
+};

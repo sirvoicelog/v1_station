@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "protocol.hpp"
 
@@ -31,6 +32,16 @@ struct Drone {
     uint8_t         tof_valid      = 0;   // zones with a reading, of 64
     uint16_t        tof_nearest_mm = 0;   // 0 = none
 };
+
+// ---- Questions a drone asks ----
+// The liftoff test ends a tip report with a line starting like this, and `y` / `n` answer it
+// (drone/components/control/command_task.cpp prints it; keep the two in step).
+constexpr char kApplyPrompt[] = "apply est?";
+inline bool is_apply_prompt(const char *text, size_t n)
+{
+    constexpr size_t k = sizeof(kApplyPrompt) - 1;
+    return text != nullptr && n >= k && std::memcmp(text, kApplyPrompt, k) == 0;
+}
 
 // ---- What the console is waiting for ----
 // expect() on a sub with this value matches any sub of that cmd.

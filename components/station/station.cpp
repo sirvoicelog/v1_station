@@ -31,6 +31,10 @@ struct Waiter {
 Waiter            g_wait;
 SemaphoreHandle_t g_wait_sem = nullptr;
 
+// Who last asked a y/n question. Guarded by g_mtx.
+struct Prompt { bool armed = false; cmd::Mac from{}; };
+Prompt g_prompt;
+
 TickType_t ms_to_ticks(uint32_t ms)
 {
     const TickType_t t = pdMS_TO_TICKS(ms);
@@ -75,14 +79,21 @@ void handle(const cmd::Message &m)
 
     switch (m.h.cmd) {
     case cmd::Cmd::Log: {
-        if (hit) break;   // the console prints it on the line of the command it answers
         const cmd::LogBody b = m.get<cmd::LogBody>();
         const int n = std::min<int>(b.len, static_cast<int>(sizeof(b.text)));   // not null-terminated
+        const bool prompt = is_apply_prompt(b.text, static_cast<size_t>(n));
+        if (prompt) {   // remember whom a bare `y` / `n` answers
+            std::lock_guard<std::mutex> lk(g_mtx);
+            g_prompt.armed = true;
+            g_prompt.from  = m.src;
+        }
+        if (hit) break;   // the console prints it on the line of the command it answers
         switch (static_cast<cmd::LogType>(m.h.sub)) {
         case cmd::LogType::Error:   ESP_LOGE(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
         case cmd::LogType::Warning: ESP_LOGW(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
         case cmd::LogType::Info:    ESP_LOGI(TAG, MACSTR " %.*s", MAC2STR(m.src), n, b.text); break;
         }
+        if (prompt) ESP_LOGI(TAG, MACSTR " -> type 'y' to apply the estimate, 'n' to drop it", MAC2STR(m.src));
         break;
     }
     case cmd::Cmd::Heartbeat:
@@ -187,6 +198,20 @@ bool wait_reply(uint32_t timeout_ms, cmd::Message &out)
     std::lock_guard<std::mutex> lk(g_mtx);
     g_wait.e.armed = false;   // gave up; a late answer is printed normally
     return false;
+}
+
+bool pending_prompt(cmd::Mac &out)
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (!g_prompt.armed) return false;
+    out = g_prompt.from;
+    return true;
+}
+
+void clear_prompt(const cmd::Mac &drone)
+{
+    std::lock_guard<std::mutex> lk(g_mtx);
+    if (g_prompt.armed && g_prompt.from == drone) g_prompt.armed = false;
 }
 
 bool set_heartbeat(const cmd::Mac &drone, bool on)

@@ -38,6 +38,17 @@ inline bool to_float(const char *s, float &out)
     return true;
 }
 
+// A motor name: "m1".."m4" (any case) or just "1".."4". out is 1..4.
+inline bool to_motor(const char *s, int &out)
+{
+    if (s == nullptr) return false;
+    if ((s[0] == 'm' || s[0] == 'M') && s[1] != '\0') ++s;
+    int v = 0;
+    if (!to_int(s, 1, 4, v)) return false;
+    out = v;
+    return true;
+}
+
 // "AA:BB:CC:DD:EE:FF" (case-insensitive, exactly six fields of at most 0xFF, nothing after).
 inline bool to_mac(const char *s, cmd::Mac &out)
 {

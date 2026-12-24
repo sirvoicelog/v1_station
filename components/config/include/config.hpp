@@ -48,6 +48,11 @@ constexpr uint32_t kPingPeriodMs      = 500;   // drones with heartbeats on are 
 constexpr uint32_t kReplyWaitMs       = 300;   // how long `drone ... request` commands wait for the answer
 constexpr size_t   kMaxDrones         = kMaxRxPeers;
 
+// The range the drone accepts for a motor strength (its cfg::kStrengthMin / kStrengthMax: keep them in step).
+// The drone refuses anything else; this only saves a round trip.
+constexpr float    kStrengthMin       = 0.50f;
+constexpr float    kStrengthMax       = 2.00f;
+
 // ---- Defaults loaded at boot ----
 // Aliases that exist as soon as the station starts, so there is nothing to retype after a
 // reset. `local alias add/remove` still work on top of them (those changes last until reset).

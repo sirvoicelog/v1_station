@@ -62,6 +62,7 @@ enum class DroneCommands : uint8_t {
     SensorReq,
     Heartbeat,
     Test,
+    Config,
     COUNT
 };
 enum class MotionSubcommand : uint8_t {
@@ -99,6 +100,15 @@ enum class TestSubcommand : uint8_t {
     Ramp,
     Corner,
     BiasCorner,
+    Liftoff,
+    Accept,
+    Decline,
+    COUNT
+};
+enum class ParamSubcommand : uint8_t {   // `drone <t> config ...`: the drone's live-tunable values
+    Set = 0,
+    Get,
+    Reset,
     COUNT
 };
 
@@ -126,6 +136,7 @@ constexpr std::array<std::pair<std::string_view, DroneCommands>, static_cast<siz
     {"sensor_req", DroneCommands::SensorReq},
     {"heartbeat",  DroneCommands::Heartbeat},
     {"test",       DroneCommands::Test},
+    {"config",     DroneCommands::Config},
 }};
 
 constexpr std::array<std::pair<std::string_view, MotionSubcommand>, static_cast<size_t>(MotionSubcommand::COUNT)> motionSubcommandTable = {{
@@ -162,6 +173,15 @@ constexpr std::array<std::pair<std::string_view, TestSubcommand>, static_cast<si
     {"ramp", TestSubcommand::Ramp},
     {"corner", TestSubcommand::Corner},
     {"bias_corner", TestSubcommand::BiasCorner},
+    {"liftoff", TestSubcommand::Liftoff},
+    {"accept", TestSubcommand::Accept},
+    {"decline", TestSubcommand::Decline},
+}};
+
+constexpr std::array<std::pair<std::string_view, ParamSubcommand>, static_cast<size_t>(ParamSubcommand::COUNT)> paramSubcommandTable = {{
+    {"set",   ParamSubcommand::Set},
+    {"get",   ParamSubcommand::Get},
+    {"reset", ParamSubcommand::Reset},
 }};
 
 template <typename Enum, size_t N>
@@ -287,6 +307,16 @@ void print_drone_usage()
         "              bias_corner  same, with the other three held near lift while one ramps (m1..m4);\n"
         "                     a corner whose bias alone tips the drone is logged as 'bias tipped' (about 2 minutes)\n"
         "              (ramp/corner/bias_corner: props off or restrained; keep 'local heartbeat' on until they end)\n"
+        "              liftoff  all motors up (each scaled by its strength, see config) until it moves. Must start level\n"
+        "                     and still. If it TIPS the motors are cut at once, the tilt is reported and better strengths are\n"
+        "                     proposed: answer with 'y' (apply) or 'n' (drop). If it rises level it holds ~0.4 s and lands.\n"
+        "                     (restrained, with slack for a few cm of rise; keep 'local heartbeat' on; a hand near 'motion cut')\n"
+        "              accept | decline   the same as 'y' / 'n' (explicit target)\n"
+        "  config      set <m1..m4> <strength>   a motor's relative strength, live: 1.0 = average, 0.5..2.0.\n"
+        "                     Above 1 = the motor gets more out of each volt, so liftoff gives it LESS command.\n"
+        "                     (the inverse of the corner test's multiplier). Takes effect at the next 'test liftoff'.\n"
+        "              get | reset   show all four | all back to 1.0\n"
+        "y / n [alias|MAC]  answer the drone's 'apply est?' question (no target: whoever asked last)\n"
     );
 }
 
@@ -333,7 +363,7 @@ bool resolve_targets(const char *arg, std::vector<cmd::Mac> &out)
 
 // ---- `drone` ----------------------------------------------------------------------
 
-enum class Kind { None, Float1, Float4, Float5, Sensor };
+enum class Kind { None, Float1, Float4, Float5, Sensor, ParamSet };
 
 int arg_count(Kind k)
 {
@@ -343,6 +373,7 @@ int arg_count(Kind k)
     case Kind::Float4: return 4;
     case Kind::Float5: return 5;
     case Kind::Sensor: return 1;
+    case Kind::ParamSet: return 2;   // <m1..m4> <value>
     }
     return 0;
 }
@@ -386,7 +417,17 @@ std::optional<Kind> kind_of(cmd::Cmd c, uint8_t sub)
         if (sub == static_cast<uint8_t>(cmd::TestType::Test) ||
             sub == static_cast<uint8_t>(cmd::TestType::Ramp) ||
             sub == static_cast<uint8_t>(cmd::TestType::Corner) ||
-            sub == static_cast<uint8_t>(cmd::TestType::BiasCorner)) return Kind::None;
+            sub == static_cast<uint8_t>(cmd::TestType::BiasCorner) ||
+            sub == static_cast<uint8_t>(cmd::TestType::Liftoff) ||
+            sub == static_cast<uint8_t>(cmd::TestType::Accept) ||
+            sub == static_cast<uint8_t>(cmd::TestType::Decline)) return Kind::None;
+        break;
+    case cmd::Cmd::Config:
+        switch (static_cast<cmd::ConfigType>(sub)) {
+        case cmd::ConfigType::SetParam: return Kind::ParamSet;
+        case cmd::ConfigType::GetParam:
+        case cmd::ConfigType::Reset:    return Kind::None;
+        }
         break;
     default:
         break;
@@ -459,7 +500,20 @@ bool resolve_drone_cmd_sub(const char *cmd_arg, const char *sub_arg, cmd::Cmd &o
         case TestSubcommand::Ramp: out_sub = static_cast<uint8_t>(cmd::TestType::Ramp); return true;
         case TestSubcommand::Corner: out_sub = static_cast<uint8_t>(cmd::TestType::Corner); return true;
         case TestSubcommand::BiasCorner: out_sub = static_cast<uint8_t>(cmd::TestType::BiasCorner); return true;
+        case TestSubcommand::Liftoff: out_sub = static_cast<uint8_t>(cmd::TestType::Liftoff); return true;
+        case TestSubcommand::Accept:  out_sub = static_cast<uint8_t>(cmd::TestType::Accept);  return true;
+        case TestSubcommand::Decline: out_sub = static_cast<uint8_t>(cmd::TestType::Decline); return true;
         case TestSubcommand::COUNT:   break;
+        }
+        return false;
+    }
+    case DroneCommands::Config: {
+        out_cmd = cmd::Cmd::Config;
+        switch (convert_to_enum<ParamSubcommand>(sub_arg, paramSubcommandTable).value_or(ParamSubcommand::COUNT)) {
+        case ParamSubcommand::Set:   out_sub = static_cast<uint8_t>(cmd::ConfigType::SetParam); return true;
+        case ParamSubcommand::Get:   out_sub = static_cast<uint8_t>(cmd::ConfigType::GetParam); return true;
+        case ParamSubcommand::Reset: out_sub = static_cast<uint8_t>(cmd::ConfigType::Reset);    return true;
+        case ParamSubcommand::COUNT: break;
         }
         return false;
     }
@@ -511,12 +565,31 @@ int cmd_drone(int argc, char **argv)
 
     float   f[5]   = { NAN, NAN, NAN, NAN, NAN };
     uint8_t sensor = UINT8_MAX;   // UINT8_MAX = "not given" to CommsWrapper
-    const int nf = (*kind == Kind::Sensor) ? 0 : arg_count(*kind);
+    const int nf = (*kind == Kind::Sensor || *kind == Kind::ParamSet) ? 0 : arg_count(*kind);
     for (int i = 0; i < nf; i++) {
         if (!parse::to_float(argv[4 + i], f[i])) {
             std::printf("not a number: %s\n", argv[4 + i]);
             return 1;
         }
+    }
+    if (*kind == Kind::ParamSet) {   // <m1..m4> <value>: the wrapper takes the Param key as its integer argument
+        int m = 0;
+        if (!parse::to_motor(argv[4], m)) {
+            std::printf("motor must be m1..m4: %s\n", argv[4]);
+            return 1;
+        }
+        if (!parse::to_float(argv[5], f[0])) {
+            std::printf("not a number: %s\n", argv[5]);
+            return 1;
+        }
+        if (f[0] < cfg::kStrengthMin || f[0] > cfg::kStrengthMax) {
+            std::printf("strength must be %.2f..%.2f (1.0 = average): %s\n", cfg::kStrengthMin, cfg::kStrengthMax, argv[5]);
+            return 1;
+        }
+        sensor = static_cast<uint8_t>(static_cast<int>(cmd::Param::MotorStrength1) + (m - 1));
+    }
+    if (c == cmd::Cmd::Config && sub == static_cast<uint8_t>(cmd::ConfigType::GetParam)) {
+        sensor = static_cast<uint8_t>(cmd::Param::MotorStrength1);   // any key answers with all four
     }
     if (*kind == Kind::Sensor) {
         int s = 0;
@@ -529,6 +602,9 @@ int cmd_drone(int argc, char **argv)
 
     std::vector<cmd::Mac> targets;
     if (!resolve_targets(argv[1], targets)) return 1;
+
+    // A new test, or an answer, settles any "apply est?" that was open for that drone.
+    if (c == cmd::Cmd::Test) for (const cmd::Mac &mac : targets) station::clear_prompt(mac);
 
     const std::optional<Expected> request = reply_for(c, sub, sensor);   // data requests: the answer is the point
     // Other commands get a Log reply from the drone ("armed", "arm refused: no link", ...).
@@ -549,7 +625,7 @@ int cmd_drone(int argc, char **argv)
         const int64_t t0 = esp_timer_get_time();
 
         const cli_err_t r = wrapper.command(c, sub, mac, sendq::Priority::Critical, cfg::kRetries,
-                                            nf > 0 ? f : nullptr, sensor);
+                                            (nf > 0 || *kind == Kind::ParamSet) ? f : nullptr, sensor);
         if (r != cli_err_t::Executed) {
             std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));
             rc = 1;
@@ -584,6 +660,56 @@ int cmd_drone(int argc, char **argv)
     }
     return rc;
 }
+
+// ---- `y` / `n`: the answer to a drone's "apply est?" ---------------------------------
+
+// With no argument it answers whichever drone asked last. The drone keeps the proposal until the next
+// liftoff run, so a late answer still works; one that was already answered gets "no estimate pending".
+int answer_prompt(bool yes, int argc, char **argv)
+{
+    cmd::Mac mac{};
+    if (argc == 2) {
+        std::vector<cmd::Mac> targets;
+        if (!resolve_targets(argv[1], targets)) return 1;
+        if (targets.size() != 1) {
+            std::printf("name one drone, not 'all'\n");
+            return 1;
+        }
+        mac = targets[0];
+    } else if (argc == 1) {
+        if (!station::pending_prompt(mac)) {
+            std::printf("nothing to answer: no drone has asked 'apply est?' (or name one: %s <alias|MAC>)\n", yes ? "y" : "n");
+            return 1;
+        }
+    } else {
+        std::printf("usage: %s [alias|MAC]\n", yes ? "y" : "n");
+        return 1;
+    }
+
+    const uint8_t sub = static_cast<uint8_t>(yes ? cmd::TestType::Accept : cmd::TestType::Decline);
+    CommsWrapper wrapper;
+    station::expect(mac, cmd::Cmd::Log, station::kAnySub);   // the drone answers with a Log line
+    const int64_t t0 = esp_timer_get_time();
+    const cli_err_t r = wrapper.command(cmd::Cmd::Test, sub, mac, sendq::Priority::Critical, cfg::kRetries);
+    if (r != cli_err_t::Executed) {
+        std::printf("  %s: %s\n", label(mac).c_str(), result_text(r));   // the question stays open: try again
+        return 1;
+    }
+    station::clear_prompt(mac);
+
+    cmd::Message reply;
+    if (!station::wait_reply(cfg::kReplyWaitMs, reply)) {
+        std::printf("  %s: queued, no confirmation from the drone within %u ms\n", label(mac).c_str(),
+                    static_cast<unsigned>(cfg::kReplyWaitMs));
+        return 0;
+    }
+    const long long ms = std::max<long long>(0, (reply.rx_us - t0) / 1000);
+    std::printf("  %s: %s  (%lld ms)\n", label(mac).c_str(), log_str(reply).c_str(), ms);
+    return 0;
+}
+
+int cmd_yes(int argc, char **argv) { return answer_prompt(true,  argc, argv); }
+int cmd_no (int argc, char **argv) { return answer_prompt(false, argc, argv); }
 
 // ---- `local` ----------------------------------------------------------------------
 
@@ -803,6 +929,20 @@ void register_commands()
     local.hint    = nullptr;
     local.func    = cmd_local;
     ESP_ERROR_CHECK(esp_console_cmd_register(&local));
+
+    esp_console_cmd_t yes{};
+    yes.command = "y";
+    yes.help    = "answer yes to a drone's 'apply est?' (liftoff test): store the proposed motor strengths. Optional: alias|MAC";
+    yes.hint    = nullptr;
+    yes.func    = cmd_yes;
+    ESP_ERROR_CHECK(esp_console_cmd_register(&yes));
+
+    esp_console_cmd_t no{};
+    no.command = "n";
+    no.help    = "answer no to a drone's 'apply est?': drop the proposal. Optional: alias|MAC";
+    no.hint    = nullptr;
+    no.func    = cmd_no;
+    ESP_ERROR_CHECK(esp_console_cmd_register(&no));
 }
 
 }  // namespace
